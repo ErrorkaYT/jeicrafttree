@@ -1,0 +1,33 @@
+modLoader = "javafml"
+loaderVersion = "[4,)"
+license = "MIT"
+
+[[mods]]
+modId = "jeicrafttree"
+version = "1.0.0"
+displayName = "JEI Craft Tree"
+description = '''
+Интерактивное дерево крафта от предмета, под курсором на экране рецепта JEI.
+ЛКМ — свернуть/развернуть узел, ПКМ — выбрать альтернативный рецепт.
+'''
+
+[[dependencies.jeicrafttree]]
+modId = "jei"
+type = "required"
+versionRange = "[19.64.0,)"
+ordering = "AFTER"
+side = "CLIENT"
+
+[[dependencies.jeicrafttree]]
+modId = "neoforge"
+type = "required"
+versionRange = "[21.1.238,)"
+ordering = "NONE"
+side = "BOTH"
+
+[[dependencies.jeicrafttree]]
+modId = "minecraft"
+type = "required"
+versionRange = "[1.21,1.21.1)"
+ordering = "NONE"
+side = "BOTH"

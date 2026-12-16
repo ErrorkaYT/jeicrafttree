@@ -1,0 +1,68 @@
+plugins {
+    id 'java-library'
+    // ModDevGradle — стандартная сборка NeoForge-модов для 1.21.x.
+    // Проверено: 2.0.78 существует на plugins.gradle.org (актуальная — 2.0.150,
+    // 08.12.2026). Версия 2.0.78 проверена локально: поднимает артефакты
+    // NeoForge 21.1.238 и компилирует проект (JDK 21, Gradle 8.14.3).
+    id 'net.neoforged.moddev' version '2.0.78'
+}
+
+version = '1.0.0'
+group = 'com.example.jeicrafttree'
+base { archivesName = 'jeicrafttree' }
+
+java.toolchain.languageVersion = JavaLanguageVersion.of(21)
+
+repositories {
+    // Maven JEI (Jared's maven) — координаты ПОДТВЕРЖДЕНЫ HTTP-проверкой 13.12.2026:
+    // pom и jar доступны для mezz.jei:jei-1.21.1-neoforge:19.64.0.455 и всех
+    // транзитивных (jei-1.21.1-common, -lib, -gui, mezz_config_gui).
+    // ВАЖНО: Modrinth Maven (api.modrinth.com/maven) для JEI возвращает 404 на все
+    // проверенные раскладки пути, хотя версия присутствует в API проекта —
+    // для JEI использовать только maven.blamejared.com (или modmaven.dev).
+    maven {
+        name = 'JaredsMaven'
+        url = 'https://maven.blamejared.com/'
+    }
+    maven {
+        name = 'ModMaven'
+        url = 'https://modmaven.dev'
+    }
+}
+
+neoForge {
+    // Версия подтверждена по приложенному JEI JAR: в его META-INF/neoforge.mods.toml
+    // требуется neoforge versionRange="[21.1.238,)".
+    version = '21.1.238'
+
+    // NeoForge ModDevGradle 2.x: mod-блок регистрирует наш мод в dev-runtime
+    mods {
+        // Создаёт мод-артефакт из classes и resources проекта
+        create("jeicrafttree") {
+            // Mod ID и метаданные берутся из META-INF/neoforge.mods.toml
+            // sourceSets указывает, где брать классы и ресурсы
+            sourceSet sourceSets.main
+        }
+    }
+
+    runs {
+        client {
+            client()
+            // Явно указываем, что наш мод должен быть в classpath
+            systemProperty 'fml.earlywindow', 'false'
+        }
+    }
+}
+
+dependencies {
+    // Версия 19.64.0.455 подтверждена по MANIFEST.MF приложенного
+    // jei-1.21.1-neoforge-19.64.0.455.jar (Implementation-Version).
+    // artifactId 'jei-1.21.1-neoforge' следует стандартному именованию JEI и
+    // совпадает с именем приложенного jar-файла; точные координаты на Maven
+    // требуется подтвердить (см. README).
+    compileOnly "mezz.jei:jei-1.21.1-neoforge:19.64.0.455"
+    runtimeOnly "mezz.jei:jei-1.21.1-neoforge:19.64.0.455"
+
+    // EMI СОЗНАТЕЛЬНО ОТСУТСТВУЕТ: по требованиям ТЗ EMI — только источник идей,
+    // он не добавляется в classpath и не используется в коде.
+}

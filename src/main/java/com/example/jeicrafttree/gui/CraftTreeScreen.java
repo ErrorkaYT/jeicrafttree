@@ -1,0 +1,1157 @@
+package com.example.jeicrafttree.gui;
+
+import com.example.jeicrafttree.CraftTree;
+import com.example.jeicrafttree.config.FavoriteTreeStorage;
+import com.example.jeicrafttree.tree.CraftNode;
+import com.example.jeicrafttree.tree.CraftTreeBuilder;
+import com.example.jeicrafttree.tree.IngKey;
+import com.example.jeicrafttree.tree.Totals;
+import mezz.jei.api.ingredients.IIngredientRenderer;
+import mezz.jei.api.ingredients.IIngredientType;
+import mezz.jei.api.recipe.IFocus;
+import mezz.jei.api.recipe.RecipeIngredientRole;
+import mezz.jei.api.runtime.IJeiRuntime;
+import mezz.jei.api.runtime.IRecipesGui;
+import net.minecraft.client.gui.GuiGraphics;
+import net.minecraft.client.gui.components.Button;
+import net.minecraft.client.gui.screens.Screen;
+import net.minecraft.client.Minecraft;
+import net.minecraft.network.chat.Component;
+import net.minecraft.resources.ResourceLocation;
+import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.Items;
+import org.jetbrains.annotations.NotNull;
+
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+
+/**
+ * Интерактивное дерево крафта (референс — EMI): дерево сверху вниз, узел = рамка
+ * (иконка типа рецепта + иконка предмета + «xN» + стрелка сворачивания), связи —
+ * белые 2px-линии, внизу — отдельная панель «Общая стоимость» (только листья,
+ * агрегация по Item).
+ *
+ * Вызовы JEI, подтверждённые по приложенному JAR:
+ *  - IIngredientManager.getIngredientRenderer(IIngredientType);
+ *  - IJeiRuntime.getIngredientManager().
+ * Остальное (GuiGraphics, Screen, Button) — стандартный NeoForge/ванильный клиент API.
+ */
+public class CraftTreeScreen extends Screen {
+
+    private static final int NODE_W = 186; // шире: имена вроде «Железный слиток» без обрезания
+    private static final int NODE_H = 46;
+    private static final int H_GAP = 26;
+    private static final int V_GAP = 64;
+    private static final int COL_W = NODE_W + H_GAP;
+    private static final int ROW_H = NODE_H + V_GAP;
+    private static final int LINE_COLOR = 0xFFFFFFFF; // белые 2px-линии, как в референсе EMI
+
+
+    private final IJeiRuntime runtime;
+    private final ItemStack target;
+    private final Screen parent;
+    private final CraftTreeBuilder builder;
+    private final Totals totals = new Totals();
+    /** IngKey -> индекс выбранного варианта РЕЦЕПТА (ПКМ). */
+    private final Map<IngKey, Integer> recipeChoice = new HashMap<>();
+    /** IngKey -> индекс выбранного варианта ПРЕДМЕТА из тега (ПКМ). */
+    private final Map<IngKey, Integer> stackChoice = new HashMap<>();
+    /** Кэш рендереров ингредиентов, чтобы не дёргать JEI каждый кадр. */
+    private final Map<IIngredientType<?>, IIngredientRenderer<?>> rendererCache = new HashMap<>();
+
+    private CraftNode root;
+    // Камера: мировые координаты левого-верхнего угла viewport.
+    private double camX = 0;
+    private double camY = 0;
+    private float scale = 1f;
+    /** Лаконический фокус-фабрик JEI (mezz.jei.library.focus.FocusFactory(IIngredientManager)
+     *  — класс есть в приложенном JAR; используется JEI-ом же для фокусов). */
+    private mezz.jei.library.focus.FocusFactory focusFactory;
+
+    private Button backButton;
+    private CraftNode hovered;
+    private final List<CraftNode> drawList = new ArrayList<>();
+
+    /** Активный экземпляр экрана — для биндов F/X/R из ClientEvents. */
+    public static CraftTreeScreen active;
+    /** Id дерева в FavoriteTreeStorage (хэш корня). */
+    private final String treeId;
+    /** Отметки «Сделано» этого дерева (по treeId; перечитываются каждый кадр). */
+    private Set<String> doneIds = Set.of();
+    /** Экранный Rect панели «Итого к добыче» — хит-тест: клик не проходит сквозь панель. */
+    private int totalsX = -1, totalsY = -1, totalsW, totalsH;
+    /** Экранный Rect кнопки-лупы «Открыть список ресурсов» (внутри панели итогов). */
+    private int totalListX = -1, totalListY = -1, totalListW, totalListH;
+    /** Звезда «В избранное» (верхний правый угол). */
+    private static final int STAR_SIZE = 16;
+    /** Логотип мода (иконка 16x16): дерево + сетка крафта + лупа. */
+    private static final ResourceLocation MOD_LOGO_ICON =
+            ResourceLocation.fromNamespaceAndPath("jeicrafttree", "textures/gui/logo_icon.png");
+    private int starX = -1, starY = -1;
+
+    /** Свёрнута ли панель «Излишки» (по умолчанию свёрнута — заголовок-кнопка). */
+    private boolean showLeftovers;
+    /** Прокрутка списка излишек (в строках сетки). */
+    private int leftoverScroll;
+    /** Экранные Rect панели «Излишки» из последнего кадра (заголовок + окно) для хит-теста. */
+    private int loHeaderX = -1, loHeaderY = -1, loHeaderW, loHeaderH;
+    private int loWinX = -1, loWinY = -1, loWinW, loWinH;
+
+    public CraftTreeScreen(IJeiRuntime runtime, ItemStack target, Screen parent) {
+        super(Component.translatable("jeicrafttree.title", target.getHoverName()));
+        this.runtime = runtime;
+        this.target = target;
+        this.parent = parent;
+        this.builder = new CraftTreeBuilder(runtime);
+        this.treeId = FavoriteTreeStorage.treeId(target);
+    }
+
+    public static void open(Minecraft mc, IJeiRuntime runtime, ItemStack stack, Screen parent) {
+        mc.setScreen(new CraftTreeScreen(runtime, stack, parent));
+    }
+
+    @Override
+    protected void init() {
+        active = this;
+        rebuild();
+        // Центрируем корень по горизонтали.
+        camX = -(root != null ? root.x - (this.width / 2.0 - NODE_W / 2.0) : 0);
+        // Кнопка «Назад» — левый верхний угол с отступом 8px: НЕ перекрывает заголовок.
+        backButton = addRenderableWidget(Button.builder(Component.translatable("gui.back"),
+                        b -> this.onClose())
+                .bounds(8, 8, 60, 20).build());
+        starX = this.width - STAR_SIZE - 10;
+        starY = 8;
+    }
+
+    @Override
+    public void onClose() {
+        if (active == this) {
+            active = null;
+        }
+        if (this.minecraft != null) {
+            this.minecraft.setScreen(parent);
+        }
+    }
+
+    /** Фон рисуем сами в render() (тёмный градиент): super.render не должен
+     *  закрашивать panorama/размытием, когда вызывается ПОСЛЕ панелей. */
+    @Override
+    public void renderBackground(@NotNull GuiGraphics g, int mouseX, int mouseY, float partialTick) {
+    }
+
+    private void rebuild() {
+        root = builder.build(target, totals, recipeChoice, stackChoice);
+        relayout();
+        // Консольная проверка структуры (Бочка / Железная руда и т.п.).
+        CraftTreeBuilder.dumpTree(root, totals, target);
+    }
+
+    /** Только пересчёт layout (ЛКМ-свёртывание): дерево и Totals НЕ пересобираются —
+     *  «Итого к добыче» не пропадает и не меняется при сворачивании ветвей. */
+    private void relayout() {
+        layout(root, 0);
+        placeX(root, 0);
+    }
+
+    // ---------- раскладка ----------
+
+    /** Возвращает ширину поддерева в «колонках» (числу листьев). */
+    private int layout(CraftNode node, int depth) {
+        node.depth = depth;
+        node.y = depth * ROW_H;
+        if (!node.expanded || node.children.isEmpty()) {
+            node.subtreeSlots = 1;
+            return 1;
+        }
+        int slots = 0;
+        for (CraftNode c : node.children) {
+            slots += layout(c, depth + 1);
+        }
+        node.subtreeSlots = Math.max(1, slots);
+        return node.subtreeSlots;
+    }
+
+    /** Проставляет абсолютные X, рекурсивно, от левого края left. */
+    private void placeX(CraftNode node, int left) {
+        if (!node.expanded || node.children.isEmpty()) {
+            node.x = left + (node.subtreeSlots * COL_W - COL_W) / 2;
+            return;
+        }
+        int cursor = left;
+        for (CraftNode c : node.children) {
+            placeX(c, cursor);
+            cursor += c.subtreeSlots * COL_W;
+        }
+        CraftNode first = node.children.get(0);
+        CraftNode last = node.children.get(node.children.size() - 1);
+        node.x = (first.x + last.x) / 2f;
+    }
+
+    // ---------- рендер ----------
+
+    @Override
+    public void render(@NotNull GuiGraphics g, int mouseX, int mouseY, float partial) {
+        // 1) Фон + заголовок/подсказки/звезда (верх экрана — scissor дерева его не трогает).
+        g.fillGradient(0, 0, this.width, this.height, 0xC8000000, 0xE0000000);
+        renderHeader(g, mouseX, mouseY);
+
+        drawList.clear();
+        hovered = null;
+        // Отметки «Сделано» — из FavoriteTreeStorage (сохраняются между перезапусками).
+        doneIds = FavoriteTreeStorage.get().getCompleted(treeId);
+        refreshDoneFlags(root);
+        collectVisible(root, mouseX, mouseY);
+
+        // Рамка панели «Итого к добыче» — ОДИН раз за кадр (нужна для панелей и
+        // хит-теста). ГЛОБАЛЬНОГО среза по panelY БОЛЬШЕ НЕТ: рабочее пространство
+        // дерева — от y = 44 (ниже заголовка) до height - 8, без горизонтального
+        // отсечения по панели. Бейдж «Излишки» и панель «Итого к добыче» рисуются
+        // ПОВЕРХ дерева непрозрачным фоном (0xF0181818) и перекрывают только то,
+        // что реально попадает в их прямоугольники; узлы правее/выше панелей
+        // остаются полностью видимыми и кликабельными.
+        TotalsLayout layout = totalsLayout();
+        int clipTop = 44; // ниже заголовка/подсказок
+        int clipBottom = this.height - 8;
+
+        // ВАЖНО: дерево рисуется на z=0! В 1.21.1 GuiGraphics.renderItem всегда
+        // добавляет pose translate(…, 150) (исходник: renderItemInternal), т.е.
+        // иконка узла лежит на z = tree_z + 150. Если поднять дерево на z=100,
+        // его иконки (z=250) окажутся ПЕРЕД панелью «Итого к добыче» (z=100)
+        // при depth-тесте GUI — иконки всплывут поверх панели, даже с flush().
+        g.pose().pushPose();
+        g.pose().scale(scale, scale, 1f);
+        g.pose().translate((float) -camX, (float) -camY, 0f);
+
+        // Scissor только по рабочей области (сверху ниже заголовка, снизу до
+        // height - 8) — НЕ по panelY на всю ширину.
+        g.enableScissor(0, clipTop, this.width, clipBottom);
+
+        // Соединительные линии: 2px белые — вертикаль вниз от родителя,
+        // горизонтальная перекладина, вертикали к каждому ребёнку (как в EMI).
+        for (CraftNode n : drawList) {
+            if (n.children.isEmpty() || !n.expanded) {
+                continue;
+            }
+            int px = (int) n.x + NODE_W / 2;
+            int py = (int) n.y + NODE_H;
+            for (CraftNode c : n.children) {
+                int cx = (int) c.x + NODE_W / 2;
+                int cy = (int) c.y;
+                int midY = (py + cy) / 2;
+                g.fill(px - 1, py, px + 1, midY, LINE_COLOR);
+                g.fill(Math.min(px, cx), midY, Math.max(px, cx) + 1, midY + 2, LINE_COLOR);
+                g.fill(cx - 1, midY, cx + 1, cy, LINE_COLOR);
+            }
+        }
+        for (CraftNode n : drawList) {
+            renderNode(g, n);
+        }
+
+        g.disableScissor();
+        g.pose().popPose();
+
+        // d) ЯВНЫЙ flush: все ПРЕДМЕТЫ узлов (renderItem в renderNode — другой
+        // RenderType-буфер, чем fill/drawString) гарантированно отрисовываются
+        // ДО панелей — иначе они всплывают поверх панели «Итого к добыче» в конце кадра.
+        g.flush();
+
+        // 3) Бейдж «Излишки» + панель «Итого к добыче» — ПОВЕРХ ВСЕГО дерева.
+        // Z-СЛОИ (depth-тест GUI активен; порядок отрисовки важен, но depth решает):
+        //   дерево: fill/линии z=0, его предметы z=150 (renderItem +150);
+        //   панели: fill/текст z=200 (> 150 — панель ПЕРЕКРЫВАЕТ иконки узлов),
+        //           их предметы z=350;
+        //   тултипы ванили z=400 — поверх всего.
+        // Порядок строгий: после этого блока в render() БОЛЬШЕ нет ни drawNode,
+        // ни renderItem узлов, ни линий — отрисовка узлов закончена на шаге (c).
+        g.pose().pushPose();
+        g.pose().translate(0f, 0f, 200f);
+        drawTotalCost(g, mouseX, mouseY, layout);   // фон 0xFF181818, рамка, заголовок, лупа, чипы
+        // g) flush — предметы панели (иконки ресурсов) ложатся ПОВЕРХ её фона.
+        g.flush();
+        renderLeftoversPanel(g);                    // бейдж «Излишки…» над итогами (0xFF181818)
+        g.flush();
+        g.pose().popPose();
+        // Клик/наведение не должно проходить СКВОЗЬ панель.
+        if (overPanel(mouseX, mouseY, layout)) {
+            hovered = null;
+        }
+
+        // 4) Ванильный рендер (виджеты — кнопка «Назад») и tooltip узла — последними.
+        super.render(g, mouseX, mouseY, partial);
+        if (hovered != null) {
+            renderTooltip(g, mouseX, mouseY, hovered);
+        }
+    }
+
+    /** Курсор над любой панелью (итоги / излишки / звезда)? */
+    private boolean overPanel(double mouseX, double mouseY, TotalsLayout layout) {
+        if (mouseX >= layout.x() - 2 && mouseX <= layout.x() + layout.w() + 2
+                && mouseY >= layout.y() - 2 && mouseY <= layout.y() + layout.h() + 2) {
+            return true;
+        }
+        if (loHeaderX >= 0 && mouseX >= loHeaderX && mouseX <= loHeaderX + loHeaderW
+                && mouseY >= loHeaderY && mouseY <= loHeaderY + loHeaderH) {
+            return true;
+        }
+        if (showLeftovers && loWinX >= 0 && mouseX >= loWinX && mouseX <= loWinX + loWinW
+                && mouseY >= loWinY && mouseY <= loWinY + loWinH) {
+            return true;
+        }
+        return mouseX >= starX - 2 && mouseX <= starX + STAR_SIZE + 2
+                && mouseY >= starY - 2 && mouseY <= starY + STAR_SIZE + 2;
+    }
+
+    /** Проставляет node.done по сохранённым отметкам «Сделано». */
+    private void refreshDoneFlags(CraftNode node) {
+        if (node == null) {
+            return;
+        }
+        node.done = doneIds.contains(nodeDoneId(node));
+        for (CraftNode c : node.children) {
+            refreshDoneFlags(c);
+        }
+    }
+
+    /** nodeId = recipeId + "|" + outputItemId + "|" + pathHash (по ТЗ; pathHash — хэш цепочки предметов от корня). */
+    private String nodeDoneId(CraftNode node) {
+        String recipeId = node.chosen != null ? node.chosen.sourceId() : "leaf";
+        StringBuilder path = new StringBuilder();
+        for (CraftNode n = node; n != null; n = n.parent) {
+            path.insert(0, n.key.id().toString() + ">");
+        }
+        return recipeId + "|" + node.key.id() + "|" + Integer.toHexString(path.toString().hashCode());
+    }
+
+    /** F-бинд: переключить отметку «Сделано» у узла под курсором. */
+    public void toggleNodeDoneUnderMouse() {
+        if (hovered != null) {
+            toggleNodeDone(hovered);
+        }
+    }
+
+    /** R-бинд: переключить вариант тега/альтернативы у узла под курсором. */
+    public void cycleAlternativeUnderMouse() {
+        if (hovered != null) {
+            cycleAlternative(hovered);
+        }
+    }
+
+    private void toggleNodeDone(CraftNode node) {
+        String nodeId = nodeDoneId(node);
+        boolean nowDone = !doneIds.contains(nodeId);
+        FavoriteTreeStorage.get().markDone(treeId, nodeId, nowDone);
+        node.done = nowDone;
+    }
+
+    /** F-бинд и звезда-кнопка: добавить/убрать текущее дерево в избранное. */
+    public void toggleFavorite() {
+        boolean now = FavoriteTreeStorage.get().toggleFavorite(target);
+        if (this.minecraft != null && this.minecraft.player != null) {
+            this.minecraft.player.displayClientMessage(Component.translatable(
+                    now ? "jeicrafttree.favorite_added" : "jeicrafttree.favorite_removed"), true);
+        }
+    }
+
+    /**
+     * Рекурсивный обход: собирает видимые узлы (с учётом свёрнутых) и сохраняет в каждом
+     * узле ИТОГОВЫЕ экранные координаты screenX/screenY — ровно тем же преобразованием,
+     * что и рендер ((node.x - camX) * scale). Хит-тест кликов использует эти же поля,
+     * поэтому попадание всегда совпадает с отрисованным прямоугольником.
+     */
+    private void collectVisible(CraftNode node, double mouseX, double mouseY) {
+        if (node == null) {
+            return;
+        }
+        drawList.add(node);
+        node.screenX = (float) ((node.x - camX) * scale);
+        node.screenY = (float) ((node.y - camY) * scale);
+        if (hovered == null && mouseX >= node.screenX && mouseX <= node.screenX + NODE_W * scale
+                && mouseY >= node.screenY && mouseY <= node.screenY + NODE_H * scale) {
+            hovered = node;
+        }
+        if (!node.expanded || node.children.isEmpty()) {
+            return;
+        }
+        for (CraftNode c : node.children) {
+            collectVisible(c, mouseX, mouseY);
+        }
+    }
+
+    private void renderNode(GuiGraphics g, CraftNode node) {
+        int x = (int) node.x;
+        int y = (int) node.y;
+        boolean isHover = node == hovered;
+
+        // Рамка узла.
+        int bg = isHover ? 0xF0303844 : 0xF01C222E;
+        int border = isHover ? 0xFFE8C87A
+                : (node.cycle ? 0xFFAA4444 : (node.isLeaf() ? 0xFF8C7A5A : 0xFF5A6B8C));
+        g.fill(x, y, x + NODE_W, y + NODE_H, bg);
+        g.fill(x, y, x + NODE_W, y + 1, border);
+        g.fill(x, y + NODE_H - 1, x + NODE_W, y + NODE_H, border);
+        g.fill(x, y, x + 1, y + NODE_H, border);
+        g.fill(x + NODE_W - 1, y, x + NODE_W, y + NODE_H, border);
+
+        // Слева — иконка ТИПА рецепта: сетка 3x3 для крафта, печь/коптильня/костёр для плавки.
+        int iconX = x + 6;
+        int iconY = y + (NODE_H - 18) / 2;
+        if (node.craftType != null) {
+            if (node.craftType == CraftTreeBuilder.CraftType.CRAFTING) {
+                renderCraftGrid(g, iconX, iconY, 18);
+            } else {
+                ItemStack stationIcon = switch (node.craftType) {
+                    case CRAFTING -> new ItemStack(Items.CRAFTING_TABLE); // недостижимо: сетка рисуется выше
+                    case SMELTING, BLASTING -> new ItemStack(Items.FURNACE);
+                    case SMOKING -> new ItemStack(Items.SMOKER);
+                    case CAMPFIRE -> new ItemStack(Items.CAMPFIRE);
+                };
+                IIngredientRenderer<?> stationRenderer = rendererFor(stationIcon);
+                if (stationRenderer != null) {
+                    g.pose().pushPose();
+                    g.pose().translate(iconX + 1, iconY + 1, 0); // 16px-иконка в ячейке 18px
+                    renderWith(g, stationRenderer, stationIcon);
+                    g.pose().popPose();
+                }
+            }
+        }
+
+        // Иконка предмета — scale 1.0 (16x16), не вылезает за рамку.
+        int itemX = iconX + 24;
+        int itemY = y + (NODE_H - 16) / 2;
+        IIngredientRenderer<?> renderer = rendererFor(node.display);
+        if (renderer != null && !node.display.isEmpty()) {
+            g.pose().pushPose();
+            g.pose().translate(itemX, itemY, 0);
+            renderWith(g, renderer, node.display);
+            g.pose().popPose();
+        }
+
+        // Название + «xN» + статус: имя НЕ режем грубо — только аккуратное «…» по ширине.
+        int tx = itemX + 22;
+        int maxTextW = NODE_W - (tx - x) - 8;
+        String name = trimToWidth(font, node.display.getHoverName().getString(), maxTextW);
+        g.drawString(font, name, tx, y + 6, 0xFFFFFFFF, false);
+        g.drawString(font, "x" + node.required, tx, y + 18, 0xFFAAAACC, false);
+        String status;
+        int statusColor;
+        if (node.isCycle() && node.isLeaf()) {
+            status = Component.translatable("jeicrafttree.cycle").getString();
+            statusColor = 0xFFCC6666;
+        } else if (node.isLeaf()) {
+            status = Component.translatable("jeicrafttree.base").getString();
+            statusColor = 0xFFD8A85A;
+        } else {
+            status = Component.translatable("jeicrafttree.crafts", node.crafts).getString();
+            statusColor = 0xFF88CCFF;
+        }
+        g.drawString(font, trimToWidth(font, status, maxTextW), tx, y + 30, statusColor, false);
+
+        // Индикатор вариантов (сверху справа): предмет (тег) или рецепт.
+        int altCount;
+        int sel;
+        if (node.alternatives.size() > 1) {
+            altCount = node.alternatives.size();
+            sel = stackChoice.getOrDefault(node.groupKey, 0);
+        } else if (node.recipeAlternatives.size() > 1) {
+            altCount = node.recipeAlternatives.size();
+            sel = recipeChoice.getOrDefault(node.key, 0);
+        } else {
+            altCount = 0;
+            sel = 0;
+        }
+        // Значок ТЕГА: ингредиент задан через тег — маленький «#» (циклический
+        // перебор варианта — ПКМ, индикатор 1/N рядом).
+        if (node.tagKey != null) {
+            g.drawString(font, "#", x + NODE_W - 44, y + 4, 0xFF66DDDD, false);
+        }
+        if (altCount > 1) {
+            g.drawString(font, (sel + 1) + "/" + altCount,
+                    x + NODE_W - 28, y + 4, 0xFFE8C87A, false);
+        }
+        // Стрелка сворачивания ▼/▶ для узлов с детьми (снизу справа).
+        if (!node.children.isEmpty()) {
+            g.drawString(font, node.expanded ? "\u25BC" : "\u25B6",
+                    x + NODE_W - 14, y + NODE_H - 12, 0xFF88FF88, false);
+        }
+
+        // Выполненные узлы — полупрозрачная завеска (визуальная отметка «Сделано»).
+        if (node.done) {
+            g.fill(x + 1, y + 1, x + NODE_W - 1, y + NODE_H - 1, 0x40000000);
+        }
+
+        // Чекбокс «Сделано» (левый верхний угол) — поверх завески:
+        // рамка; зелёная галочка — выполнено.
+        int chX = x + 3, chY = y + 3;
+        g.fill(chX, chY, chX + 10, chY + 10, node.done ? 0xC01E5A2E : 0xA0101418);
+        g.fill(chX, chY, chX + 10, chY + 1, 0xFF88AA88);
+        g.fill(chX, chY + 9, chX + 10, chY + 10, 0xFF88AA88);
+        g.fill(chX, chY, chX + 1, chY + 10, 0xFF88AA88);
+        g.fill(chX + 9, chY, chX + 10, chY + 10, 0xFF88AA88);
+        if (node.done) {
+            g.drawString(font, "\u2714", chX + 1, chY - 1, 0xFF66FF88, false);
+        }
+    }
+
+    /** Пиксельная «сетка крафта» 3x3 (иконка типа рецепта, как в референсе). */
+    private void renderCraftGrid(GuiGraphics g, int x, int y, int size) {
+        int cell = size / 3;
+        int pad = 1;
+        int bg = 0xFF2A2F3A;
+        for (int r = 0; r < 3; r++) {
+            for (int c = 0; c < 3; c++) {
+                int cx = x + c * cell;
+                int cy = y + r * cell;
+                g.fill(cx + pad, cy + pad, cx + cell - pad, cy + cell - pad, bg);
+            }
+        }
+    }
+
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    private void renderWith(GuiGraphics g, IIngredientRenderer renderer, ItemStack stack) {
+        renderer.render(g, stack);
+    }
+
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    private IIngredientRenderer<?> rendererFor(ItemStack stack) {
+        // getIngredientTypeChecked(IIngredientType)/getIngredientRenderer — подтверждены в JAR.
+        IIngredientType<ItemStack> itemStackType =
+                runtime.getIngredientManager().getIngredientTypeChecked(ItemStack.class).orElse(null);
+        if (itemStackType == null) {
+            return null;
+        }
+        return rendererCache.computeIfAbsent(itemStackType,
+                t -> runtime.getIngredientManager().getIngredientRenderer(itemStackType));
+    }
+
+    /** Верх экрана: заголовок, инструкция, звезда «В избранное» (кнопка «Назад»
+     *  рисуется виджетом в super.render, вызываемом после всех панелей). */
+    private void renderHeader(GuiGraphics g, int mouseX, int mouseY) {
+        // Заголовок — ПРАВЕЕ кнопки «Назад» (titleX = правый край кнопки + 12,
+        // titleY = 12), чтобы не перекрывать её; длинный заголовок обрезается «…».
+        int titleX = backButton.getX() + backButton.getWidth() + 12;
+        int titleY = 12;
+        g.drawString(font, trimToWidth(font, title.getString(),
+                this.width - titleX - STAR_SIZE - 24), titleX, titleY, 0xFFFFFFFF, false);
+        // Инструкция — НИЖЕ заголовка (titleY + 14): не наезжает на кнопку и заголовок;
+        // шрифт 0.8x + обрезка по ширине — не уезжает за правый край.
+        float hintScale = 0.8f;
+        String hint = Component.translatable("jeicrafttree.hint").getString();
+        int hintMaxW = (int) ((this.width - titleX - 8) / hintScale);
+        g.pose().pushPose();
+        g.pose().translate(titleX, titleY + 14, 0f);
+        g.pose().scale(hintScale, hintScale, 1f);
+        g.drawString(font, trimToWidth(font, hint, hintMaxW), 0, 0, 0xFF99AABB, false);
+        g.pose().popPose();
+
+        // Звезда «В избранное / Убрать из избранного» (верхний правый угол):
+        // золотая рамка — дерево в избранном, тусклая — нет.
+        starX = this.width - STAR_SIZE - 10;
+        starY = 8;
+        boolean fav = FavoriteTreeStorage.get().isFavorite(treeId);
+        g.fill(starX - 3, starY - 3, starX + STAR_SIZE + 3, starY + STAR_SIZE + 3, 0xF2101820);
+        g.fill(starX - 3, starY - 3, starX + STAR_SIZE + 3, starY - 2,
+                fav ? 0xFFE8C87A : 0xFF5A6B8C);
+        g.fill(starX - 3, starY + STAR_SIZE + 2, starX + STAR_SIZE + 3, starY + STAR_SIZE + 3,
+                fav ? 0xFFE8C87A : 0xFF5A6B8C);
+        g.fill(starX - 3, starY - 3, starX - 2, starY + STAR_SIZE + 3, fav ? 0xFFE8C87A : 0xFF5A6B8C);
+        g.fill(starX + STAR_SIZE + 2, starY - 3, starX + STAR_SIZE + 3, starY + STAR_SIZE + 3,
+                fav ? 0xFFE8C87A : 0xFF5A6B8C);
+        // Логотип мода (зелёное дерево + сетка крафта + лупа) вместо звезды Незера.
+        g.blit(MOD_LOGO_ICON, starX, starY, 0, 0, STAR_SIZE, STAR_SIZE, STAR_SIZE, STAR_SIZE);
+        // Тултип звезды.
+        if (mouseX >= starX - 2 && mouseX <= starX + STAR_SIZE + 2
+                && mouseY >= starY - 2 && mouseY <= starY + STAR_SIZE + 2) {
+            String tip = Component.translatable(fav
+                    ? "jeicrafttree.favorite_remove" : "jeicrafttree.favorite").getString();
+            int tw = font.width(tip) + 8;
+            int tx2 = Math.max(4, Math.min(starX + STAR_SIZE - tw, this.width - tw - 4));
+            int ty2 = starY + STAR_SIZE + 6;
+            g.fill(tx2, ty2, tx2 + tw, ty2 + 12, 0xF0101418);
+            g.fill(tx2, ty2, tx2 + tw, ty2 + 1, 0xFF5566AA);
+            g.fill(tx2, ty2 + 11, tx2 + tw, ty2 + 12, 0xFF5566AA);
+            g.fill(tx2, ty2, tx2 + 1, ty2 + 12, 0xFF5566AA);
+            g.fill(tx2 + tw - 1, ty2, tx2 + tw, ty2 + 12, 0xFF5566AA);
+            g.drawString(font, tip, tx2 + 4, ty2 + 2, 0xFFDDDDDD, false);
+        }
+    }
+
+    /**
+     * Блок «Общая стоимость» внизу экрана: тёмная панель, иконка базового ресурса
+     * и «xN». Здесь только листья дерева (предметы без рецепта), с множителем
+     * по всей цепочке; альтернативы тега не дублируются (выбран один вариант).
+     */
+    /**
+     * Панель «Итого к добыче» — ЕДИНСТВЕННЫЙ метод отрисовки панели (подложка,
+     * рамка, иконки ресурсов, xN, заголовок, подписи строк). Вызывается из render()
+     * ровно один раз — после линий и узлов; ни drawNode, ни линии не рисуются после.
+     * Вызывается вне renderBackground, pose() на момент вызова — identity.
+     */
+    /** Свёрнута ли панель «Итого к добыче» (клик по заголовку/стрелке). */
+    private boolean totalsExpanded = true;
+    /** Высота шапки панели — для хит-теста «клик по заголовку». */
+    private int totalsHeaderH = TL_HEADER_H;
+
+    // Метрики компактной панели «Итого к добыче».
+    private static final int TL_PAD = 6;
+    private static final int TL_HEADER_H = 22;   // строка заголовка (свёрнута = только она)
+    private static final int TL_ROW_H = 22;      // ряд ресурсов
+    private static final int TL_GAP = 6;         // зазор между чипами
+    private static final int TL_MAX_ROWS = 2;    // максимум 2 ряда — НЕ пол-экрана
+
+    /** Раскладка панели: рамка + сетка ресурсов; считается ОДИН раз за кадр. */
+    private record TotalsLayout(int x, int y, int w, int h, int cols, int chipW,
+                                int shownRows, boolean overflow, int magX, int magY, int magS) {}
+
+    /**
+     * Геометрия панели (по ТЗ): panelX = 8; ширина — по содержимому, но НЕ шире
+     * 70% экрана; высота в свёрнутом виде — только строка заголовка (22px),
+     * в развёрнутом — по содержимому (иконки + количества), максимум 2 ряда;
+     * panelY = height - panelH - 8.
+     */
+    private TotalsLayout totalsLayout() {
+        List<Map.Entry<ResourceLocation, Long>> entries = new ArrayList<>(totals.base.entrySet());
+        int maxAmtW = 0;
+        for (Map.Entry<ResourceLocation, Long> e : entries) {
+            maxAmtW = Math.max(maxAmtW, font.width("x" + e.getValue()));
+        }
+        // Чип: иконка 16 + «xN» + имя (обрезается «…», максимум ~80px).
+        int chipW = Math.min(190, Math.max(80, 16 + 4 + maxAmtW + 86));
+        int maxW = (int) (this.width * 0.7);
+        int cols = entries.isEmpty() ? 1 : Math.min(entries.size(),
+                Math.max(1, (maxW - TL_PAD * 2 + TL_GAP) / (chipW + TL_GAP)));
+        int totalRows = (entries.size() + cols - 1) / cols;
+        boolean overflow = totalsExpanded && !entries.isEmpty() && totalRows > TL_MAX_ROWS;
+        int shownRows = overflow ? TL_MAX_ROWS : Math.max(1, totalRows);
+        int magS = 16;
+        int headerW = font.width(headerText(entries.size())) + 8 + magS + TL_PAD + 6;
+        int contentW = TL_PAD * 2 + cols * chipW + Math.max(0, cols - 1) * TL_GAP;
+        int w = entries.isEmpty() ? Math.min(maxW, headerW)
+                : Math.min(maxW, Math.max(headerW, contentW));
+        int h;
+        if (!totalsExpanded || entries.isEmpty()) {
+            h = TL_HEADER_H;
+        } else {
+            h = TL_HEADER_H + TL_PAD + shownRows * TL_ROW_H + Math.max(0, shownRows - 1) * 4 + TL_PAD;
+        }
+        int x = 8;
+        int y = this.height - h - 8;
+        int magX = x + w - TL_PAD - magS - 2;
+        int magY = y + (TL_HEADER_H - magS) / 2;
+        return new TotalsLayout(x, y, w, h, cols, chipW, shownRows, overflow, magX, magY, magS);
+    }
+
+    /** Текст заголовка панели: развёрнут — «Итого к добыче ▼», свёрнут — «… ▶ (N)». */
+    private String headerText(int count) {
+        return Component.translatable("jeicrafttree.summary").getString()
+                + (totalsExpanded ? " \u25BC" : " \u25B6 (" + count + ")");
+    }
+
+    /**
+     * Панель «Итого к добыче» — ЕДИНСТВЕННЫЙ метод её отрисовки (подложка, рамка,
+     * заголовок, стрелка, кнопка-лупа, при totalsExpanded — чипы ресурсов).
+     * Вызывается из render() ровно один раз — после disableScissor() и после
+     * линий/узлов; pose() на момент вызова — identity.
+     */
+    private void drawTotalCost(GuiGraphics g, int mouseX, int mouseY, TotalsLayout layout) {
+        int x = layout.x(), y = layout.y(), w = layout.w(), h = layout.h();
+        // Рамка панели запоминается для хит-теста и позиционирования «Излишек».
+        totalsX = x;
+        totalsY = y;
+        totalsW = w;
+        totalsH = h;
+        totalsHeaderH = TL_HEADER_H;
+        totalsBarX = x;
+        totalsBarTop = y;
+
+        // Полностью НЕПРОЗРАЧНЫЙ фон 0xFF181818 + рамка (альфа 0xFF — сквозь
+        // панель не просвечивают узлы/их предметы).
+        g.fill(x - 1, y - 1, x + w + 1, y + h + 1, 0xFF3C4A66);
+        g.fill(x, y, x + w, y + h, 0xFF181818);
+
+        // Заголовок + стрелка сворачивания (клик по заголовку переключает totalsExpanded).
+        g.drawString(font, headerText(totals.base.size()), x + TL_PAD,
+                y + (TL_HEADER_H - 9) / 2, 0xFFE8C87A, false);
+
+        // Кнопка-лупа «Открыть список ресурсов» — работает и в свёрнутом, и в
+        // развёрнутом состоянии.
+        int magX = layout.magX(), magY = layout.magY(), magS = layout.magS();
+        boolean magHover = mouseX >= magX - 2 && mouseX <= magX + magS + 2
+                && mouseY >= magY - 2 && mouseY <= magY + magS + 2;
+        int lc = magHover ? 0xFFE8C87A : 0xFF99AABB;
+        g.fill(magX - 2, magY - 2, magX + magS + 2, magY + magS + 2, magHover ? 0x60E8C87A : 0x403C4A66);
+        g.fill(magX - 2, magY - 2, magX + magS + 2, magY - 1, lc);
+        g.fill(magX - 2, magY + magS + 1, magX + magS + 2, magY + magS + 2, lc);
+        g.fill(magX - 2, magY - 2, magX - 1, magY + magS + 2, lc);
+        g.fill(magX + magS + 1, magY - 2, magX + magS + 2, magY + magS + 2, lc);
+        // Пиксельная лупа (линза + ручка).
+        g.fill(magX, magY, magX + 7, magY + 1, lc);
+        g.fill(magX, magY, magX + 1, magY + 7, lc);
+        g.fill(magX + 6, magY, magX + 7, magY + 4, lc);
+        g.fill(magX, magY + 6, magX + 4, magY + 7, lc);
+        g.fill(magX + 6, magY + 6, magX + 8, magY + 8, lc);
+        g.fill(magX + 7, magY + 7, magX + 9, magY + 9, lc);
+        totalListX = magX - 2;
+        totalListY = magY - 2;
+        totalListW = magS + 4;
+        totalListH = magS + 4;
+        // Тултип лупы при наведении.
+        if (magHover) {
+            String tip = Component.translatable("jeicrafttree.total_list").getString();
+            int tw = font.width(tip) + 8;
+            int tx2 = Math.max(4, Math.min(mouseX - tw / 2, this.width - tw - 4));
+            int ty2 = Math.min(magY + magS + 6, this.height - 16);
+            g.fill(tx2, ty2, tx2 + tw, ty2 + 12, 0xF0101418);
+            g.fill(tx2, ty2, tx2 + tw, ty2 + 1, 0xFF5566AA);
+            g.fill(tx2, ty2 + 11, tx2 + tw, ty2 + 12, 0xFF5566AA);
+            g.fill(tx2, ty2, tx2 + 1, ty2 + 12, 0xFF5566AA);
+            g.fill(tx2 + tw - 1, ty2, tx2 + tw, ty2 + 12, 0xFF5566AA);
+            g.drawString(font, tip, tx2 + 4, ty2 + 2, 0xFFDDDDDD, false);
+        }
+
+        if (!totalsExpanded || totals.base.isEmpty()) {
+            return;
+        }
+
+        // Ресурсы — чипы «иконка + xN + имя», максимум TL_MAX_ROWS рядов ВНУТРИ рамки.
+        // Если не влезают — последняя ячейка становится «…+N» (панель не растёт на пол-экрана).
+        List<Map.Entry<ResourceLocation, Long>> entries = new ArrayList<>(totals.base.entrySet());
+        int pitch = layout.chipW() + TL_GAP;
+        int cells = layout.cols() * layout.shownRows();
+        for (int i = 0; i < cells; i++) {
+            int cx = x + TL_PAD + (i % layout.cols()) * pitch;
+            int cy = y + TL_HEADER_H + TL_PAD + (i / layout.cols()) * (TL_ROW_H + 4);
+            if (layout.overflow() && i == cells - 1) {
+                String more = "\u2026+" + (entries.size() - (cells - 1));
+                g.drawString(font, trimToWidth(font, more, layout.chipW() - 4),
+                        cx + 2, cy + (TL_ROW_H - 9) / 2, 0xFF99AABB, false);
+                continue;
+            }
+            if (i >= entries.size()) {
+                continue;
+            }
+            Map.Entry<ResourceLocation, Long> e = entries.get(i);
+            Totals.Meta meta = totals.meta.get(e.getKey());
+            ItemStack st = (meta != null && meta.icon() != null) ? meta.icon() : iconFor(e.getKey());
+            if (st != null) {
+                IIngredientRenderer<?> renderer = rendererFor(st);
+                if (renderer != null) {
+                    g.pose().pushPose();
+                    g.pose().translate(cx, cy + 3, 0);
+                    renderWith(g, renderer, st);
+                    g.pose().popPose();
+                } else {
+                    g.renderItem(st, cx, cy + 3);
+                }
+            }
+            String amt = "x" + e.getValue();
+            g.drawString(font, amt, cx + 20, cy + (TL_ROW_H - 9) / 2, 0xFFFFE08A, false);
+            String name = meta != null && meta.name() != null
+                    ? meta.name().getString()
+                    : (st != null ? st.getHoverName().getString() : e.getKey().toString());
+            g.drawString(font, trimToWidth(font, name, layout.chipW() - 24 - font.width(amt) - 4),
+                    cx + 24 + font.width(amt), cy + (TL_ROW_H - 9) / 2, 0xFFDDDDDD, false);
+        }
+    }
+
+    /**
+     * Сворачиваемая панель «Излишки»: заголовок-кнопка «[▼/▶] Излишки промежуточных
+     * крафтов: <N видов>» (или «Излишки: нет»), при разворачивании — тёмное окно со
+     * списком «иконка + x<кол-во> + локализованное имя» сеткой в несколько колонок.
+     * Расположение: слева над панелью «Итого к добыче» (не перекрываются),
+     * высота окна ограничена свободным местом сверху, лишнее — прокруткой.
+     */
+    private int totalsBarX;
+    private int totalsBarTop;
+
+    private void renderLeftoversPanel(GuiGraphics g) {
+        loHeaderX = loHeaderY = -1;
+        loWinX = loWinY = -1;
+        List<Map.Entry<ResourceLocation, Long>> entries = new ArrayList<>(totals.surplus.entrySet());
+
+        final int headH = 16;
+        String headText = entries.isEmpty()
+                ? Component.translatable("jeicrafttree.surplus_empty").getString()
+                : Component.translatable("jeicrafttree.surplus_header", entries.size()).getString();
+        int headW = font.width(headText) + 18;
+        int hx = Math.max(4, Math.min(totalsBarX, this.width - headW - 4));
+        int hy = Math.max(28, totalsBarTop - 6 - headH);
+        loHeaderX = hx; loHeaderY = hy; loHeaderW = headW; loHeaderH = headH;
+
+        // Заголовок-кнопка (бейдж): полностью непрозрачный фон 0xFF181818 + рамка.
+        g.fill(hx - 1, hy - 1, hx + headW + 1, hy + headH + 1, 0xFF3C4A66);
+        g.fill(hx, hy, hx + headW, hy + headH, 0xFF181818);
+        g.fill(hx, hy, hx + headW, hy + 1, 0xFF4A6E8C);
+        g.fill(hx, hy + headH - 1, hx + headW, hy + headH, 0xFF4A6E8C);
+        g.fill(hx, hy, hx + 1, hy + headH, 0xFF4A6E8C);
+        g.fill(hx + headW - 1, hy, hx + headW, hy + headH, 0xFF4A6E8C);
+        g.drawString(font, (showLeftovers ? "\u25BC " : "\u25B6 ") + headText,
+                hx + 5, hy + 4, 0xFF88CCFF, false);
+
+        if (entries.isEmpty() || !showLeftovers) {
+            return;
+        }
+
+        // ----- Развёрнутое окно со списком -----
+        final int pad = 5, rowH = 20, iconSz = 16, gap = 4;
+        // Фиксированная ширина ячейки: иконка + «xN» + имя (обрезается с «…»). Имена
+        // берём ЛОКАЛИЗОВАННЫЕ (getHoverName), не registry id.
+        int maxAmtW = 0;
+        for (Map.Entry<ResourceLocation, Long> e : entries) {
+            maxAmtW = Math.max(maxAmtW, font.width("x" + e.getValue()));
+        }
+        int cellW = Math.min(160, iconSz + gap + maxAmtW + 4 + 70); // имя ~70px, дальше «…»
+        int cols = Math.max(1, Math.min(4, (this.width - 24) / cellW));
+        int rowsTotal = (entries.size() + cols - 1) / cols;
+        int availH = hy - 32; // сверху: ниже заголовка/инструкции экрана
+        int visibleRows = Math.max(1, (availH - pad * 2) / rowH);
+        visibleRows = Math.min(visibleRows, rowsTotal);
+        int winW = pad * 2 + cols * cellW;
+        int winH = pad * 2 + visibleRows * rowH;
+        int wx = Math.max(4, Math.min(totalsBarX, this.width - winW - 4));
+        int wy = Math.max(28, hy - 4 - winH);
+        winH = Math.min(winH, hy - 4 - wy); // жёсткий clamp по высоте, окно не вылезаёт
+        visibleRows = Math.max(1, (winH - pad * 2) / rowH);
+        int maxScroll = Math.max(0, rowsTotal - visibleRows);
+        leftoverScroll = Math.max(0, Math.min(leftoverScroll, maxScroll));
+        loWinX = wx; loWinY = wy; loWinW = winW; loWinH = winH;
+
+        // Рамка окна (фон полностью непрозрачный).
+        g.fill(wx - 2, wy - 2, wx + winW + 2, wy + winH + 2, 0xFF3C4A66);
+        g.fill(wx, wy, wx + winW, wy + winH, 0xFF181818);
+
+        for (int r = leftoverScroll; r < rowsTotal && r - leftoverScroll < visibleRows; r++) {
+            int idx0 = r * cols;
+            for (int c = 0; c < cols && idx0 + c < entries.size(); c++) {
+                Map.Entry<ResourceLocation, Long> e = entries.get(idx0 + c);
+                ItemStack st = iconFor(e.getKey());
+                if (st == null) {
+                    continue;
+                }
+                int cx = wx + pad + c * cellW;
+                int cy = wy + pad + (r - leftoverScroll) * rowH;
+                IIngredientRenderer<?> renderer = rendererFor(st);
+                if (renderer != null) {
+                    g.pose().pushPose();
+                    g.pose().translate(cx, cy + 2, 0);
+                    renderWith(g, renderer, st);
+                    g.pose().popPose();
+                }
+                String txt = "x" + e.getValue() + "  " + st.getHoverName().getString();
+                g.drawString(font, trimToWidth(font, txt, cellW - iconSz - gap - 2),
+                        cx + iconSz + gap, cy + 4, 0xFFDDDDDD, false);
+            }
+        }
+        // Индикаторы прокрутки.
+        if (leftoverScroll > 0) {
+            g.drawString(font, "\u25B2", wx + winW - 10, wy + 3, 0xFF88CCFF, false);
+        }
+        if (leftoverScroll < maxScroll) {
+            g.drawString(font, "\u25BC", wx + winW - 10, wy + winH - 11, 0xFF88CCFF, false);
+        }
+    }
+
+    /** Стек предмета по registry id. */
+    private ItemStack iconFor(ResourceLocation id) {
+        var item = net.minecraft.core.registries.BuiltInRegistries.ITEM.get(id);
+        if (item == Items.AIR) {
+            return null;
+        }
+        return item.getDefaultInstance();
+    }
+
+    /**
+     * Компактный тултип узла: максимум 3 строки, шрифт 0.8x через pose().scale вокруг
+     * позиции тултипа, тёмный полупрозрачный фон с рамкой, отступ 4px, ширина не более
+     * ~275 логических px (~220 px экранных), длинные строки обрезаются «…». Позиция
+     * рядом с курсором с жёстким clamp в пределы экрана.
+     */
+    private void renderTooltip(GuiGraphics g, int mouseX, int mouseY, CraftNode node) {
+        List<String> lines = new ArrayList<>();
+        // Строка 1: «<Имя предмета> x<кол-во>» — локализованное имя, не сырой ID.
+        lines.add(node.display.getHoverName().getString() + " x" + node.required);
+        // Строка 2: «Рецепт i/total» либо статус базового/циклического материала.
+        if (node.isLeaf()) {
+            lines.add(node.cycle
+                    ? Component.translatable("jeicrafttree.cycle").getString()
+                    : Component.translatable("jeicrafttree.base").getString());
+        } else {
+            int total = Math.max(1, node.recipeAlternatives.size());
+            int sel = recipeChoice.getOrDefault(node.key,
+                    node.chosenIndex >= 0 ? node.chosenIndex : 0);
+            sel = ((sel % total) + total) % total;
+            lines.add(Component.translatable("jeicrafttree.recipe_pos", sel + 1, total).getString());
+        }
+        // Строка 3: короткая подсказка управления.
+        lines.add(Component.translatable("jeicrafttree.nodehint").getString());
+
+        final float ts = 0.8f;          // масштаб тултипа (мелкий шрифт)
+        final int pad = 4;              // внутренний отступ
+        final int maxLogicalW = 275;    // ~220 экранных px при 0.8x
+        int w = pad * 2;
+        for (String s : lines) {
+            w = Math.max(w, font.width(s) + pad * 2);
+        }
+        w = Math.min(w, maxLogicalW);
+        int h = lines.size() * 11 + pad * 2;
+        int fw = (int) Math.ceil(w * ts);
+        int fh = (int) Math.ceil(h * ts);
+        // Clamp: тултип рядом с курсором, но всегда внутри экрана.
+        int tx = Math.max(4, Math.min((int) (mouseX + 12), this.width - fw - 4));
+        int ty = Math.max(4, Math.min((int) (mouseY - fh - 8), this.height - fh - 4));
+
+        g.pose().pushPose();
+        g.pose().translate(tx, ty, 0f);
+        g.pose().scale(ts, ts, 1f);
+        g.fill(0, 0, w, h, 0xF0101418); // тёмный полупрозрачный фон
+        g.fill(0, 0, w, 1, 0xFF5566AA); // рамка
+        g.fill(0, h - 1, w, h, 0xFF5566AA);
+        g.fill(0, 0, 1, h, 0xFF5566AA);
+        g.fill(w - 1, 0, w, h, 0xFF5566AA);
+        int yy = pad + 1;
+        for (String s : lines) {
+            g.drawString(font, trimToWidth(font, s, w - pad * 2), pad, yy, 0xFFDDDDDD, false);
+            yy += 11;
+        }
+        g.pose().popPose();
+    }
+
+    private static String shortId(ResourceLocation id) {
+        String s = id.toString();
+        int colon = s.indexOf(':');
+        return colon >= 0 ? s.substring(colon + 1) : s;
+    }
+
+    private static String trim(String s, int max) {
+        return s.length() <= max ? s : s.substring(0, max - 1) + "\u2026";
+    }
+
+    /** Аккуратное сокращение по ПИКСЕЛЬНОЙ ширине (имя «Железный слиток» целиком влезает). */
+    private static String trimToWidth(net.minecraft.client.gui.Font font, String s, int maxW) {
+        if (font.width(s) <= maxW) {
+            return s;
+        }
+        StringBuilder sb = new StringBuilder(s);
+        while (sb.length() > 1 && font.width(sb.toString() + "\u2026") > maxW) {
+            sb.deleteCharAt(sb.length() - 1);
+        }
+        return sb + "\u2026";
+    }
+
+    // ---------- ввод ----------
+
+    @Override
+    public boolean mouseClicked(double mouseX, double mouseY, int button) {
+        // Заголовок-кнопка панели «Излишки»: ЛКМ — развернуть/свернуть окно.
+        if (loHeaderX >= 0 && mouseX >= loHeaderX && mouseX <= loHeaderX + loHeaderW
+                && mouseY >= loHeaderY && mouseY <= loHeaderY + loHeaderH) {
+            showLeftovers = !showLeftovers;
+            leftoverScroll = 0;
+            return true;
+        }
+        // Клик внутри развёрнутого окна «Излишек» — поглощаем (не проваливается в дерево).
+        if (showLeftovers && loWinX >= 0 && mouseX >= loWinX && mouseX <= loWinX + loWinW
+                && mouseY >= loWinY && mouseY <= loWinY + loWinH) {
+            return true;
+        }
+        // Лупа «Открыть список ресурсов» (внутри панели итогов — проверяем ДО поглощения
+        // клика панелью): открывает TotalCostScreen поверх дерева (parent — этот экран,
+        // состояние дерева сохраняется).
+        if (totalListX >= 0 && mouseX >= totalListX && mouseX <= totalListX + totalListW
+                && mouseY >= totalListY && mouseY <= totalListY + totalListH) {
+            if (button == 0) {
+                this.minecraft.setScreen(new TotalCostScreen(this, totals));
+                return true;
+            }
+        }
+        // Клик по ЗАГОЛОВКУ панели «Итого к добыче» — свернуть/развернуть (totalsExpanded).
+        // Работает и в свёрнутом, и в развёрнутом состоянии (лупа проверяется выше).
+        if (button == 0 && totalsX >= 0
+                && mouseX >= totalsX && mouseX <= totalsX + totalsW
+                && mouseY >= totalsY && mouseY <= totalsY + totalsHeaderH) {
+            totalsExpanded = !totalsExpanded;
+            return true;
+        }
+        // Панель «Итого к добыче» — клик НЕ проходит сквозь неё.
+        if (totalsX >= 0 && mouseX >= totalsX - 2 && mouseX <= totalsX + totalsW + 2
+                && mouseY >= totalsY - 2 && mouseY <= totalsY + totalsH + 2) {
+            return true;
+        }
+        // Звезда «В избранное / Убрать из избранного» (верхний правый угол).
+        if (starX >= 0 && mouseX >= starX - 2 && mouseX <= starX + STAR_SIZE + 2
+                && mouseY >= starY - 2 && mouseY <= starY + STAR_SIZE + 2) {
+            if (button == 0) {
+                toggleFavorite();
+                return true;
+            }
+        }
+        // Глобального «блок по panelY» больше нет: хит-тест узлов работает по всей
+        // рабочей области. Клик блокируется только ВНУТРИ реальных прямоугольников
+        // панелей (итоги / излишки / звезда) — проверки выше уже сделали return true.
+        CraftNode n = nodeAtScreen(mouseX, mouseY);
+        if (n != null) {
+            if (button == 0 && hasShiftDown()) {
+                // Shift+ЛКМ — рецепт узла в JEI.
+                openInJei(n);
+                return true;
+            }
+            if (button == 1) {
+                // ПКМ — следующий вариант (предмет из тега, затем рецепты) + пересчёт Totals.
+                cycleAlternative(n);
+                return true;
+            }
+            if (button == 2) {
+                // СКМ — тоже открыть рецепт в JEI.
+                openInJei(n);
+                return true;
+            }
+            if (button == 0) {
+                // Чекбокс «Сделано» в левом верхнем углу узла — клик переключает отметку
+                // (визуал: галочка + полупрозрачность; сохраняется в FavoriteTreeStorage).
+                if (!hasShiftDown()) {
+                    float cs = 14 * scale;
+                    if (mouseX >= n.screenX && mouseX <= n.screenX + cs
+                            && mouseY >= n.screenY && mouseY <= n.screenY + cs) {
+                        toggleNodeDone(n);
+                        return true;
+                    }
+                }
+                // ЛКМ — свернуть/развернуть. Только layout: дерево и Totals не трогаем.
+                if (!n.children.isEmpty()) {
+                    n.expanded = !n.expanded;
+                    relayout();
+                }
+                return true; // клик по узлу всегда обрабатываем, super не теряем зря
+            }
+        }
+        return super.mouseClicked(mouseX, mouseY, button);
+    }
+
+    /**
+     * ПКМ: если у узла есть варианты ПРЕДМЕТА (тег) — переключить выбранный ItemStack
+     * по кругу; иначе — следующий вариант РЕЦЕПТА. В обоих случаях дерево и Total Cost
+     * пересчитываются (rebuild).
+     */
+    private void cycleAlternative(CraftNode node) {
+        if (node.alternatives.size() > 1) {
+            int cur = stackChoice.getOrDefault(node.groupKey, 0);
+            stackChoice.put(node.groupKey, (cur + 1) % node.alternatives.size());
+            rebuild();
+        } else if (node.recipeAlternatives.size() > 1) {
+            // Старт от реально показанного рецепта (builder мог пропустить циклические).
+            int cur = recipeChoice.getOrDefault(node.key,
+                    node.chosenIndex >= 0 ? node.chosenIndex : 0);
+            recipeChoice.put(node.key, (cur + 1) % node.recipeAlternatives.size());
+            rebuild();
+        }
+    }
+
+    /**
+     * Shift+ЛКМ / СКМ: открыть страницу рецепта узла в JEI.
+     * Сигнатуры подтверждены по приложенному JAR (mezz/jei/api/runtime/IRecipesGui.java):
+     *  - <T> showRecipes(IRecipeCategory<T>, List<T>, List<IFocus<?>>) — точная страница
+     *    рецепта (holder — RecipeHolder, т.е. тот тип, что хранят ванильные категории JEI);
+     *  - default <V> show(IFocus<V>) — фокус на предмет (OUTPUT — рецепты «дающие» его,
+     *    INPUT — рецепты «использующие» его; для базовых материалов без рецепта берём INPUT).
+     * JEI-овский RecipesGui.open() ставит свой экран поверх и запоминает наш как parent —
+     * ESC возвращает в дерево.
+     */
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    private void openInJei(CraftNode node) {
+        if (this.minecraft == null) {
+            return;
+        }
+        IRecipesGui gui = runtime.getRecipesGui();
+        CraftTreeBuilder.Candidate c = node.chosen;
+        if (c != null && c.holder() != null) {
+            try {
+                List<IFocus<?>> focuses = new ArrayList<>();
+                IFocus<ItemStack> of = focus(RecipeIngredientRole.OUTPUT, c.output());
+                if (of != null) {
+                    focuses.add(of);
+                }
+                gui.showRecipes((mezz.jei.api.recipe.category.IRecipeCategory) c.category(),
+                        List.of(c.holder()), focuses);
+                return;
+            } catch (Throwable t) {
+                CraftTreeBuilder.LOGGER.error("[TREE] JEI showRecipes failed — fallback на фокус", t);
+            }
+        }
+        // Лист (базовый материал):recipes, где предмет используется.
+        try {
+            IFocus<ItemStack> f = focus(RecipeIngredientRole.INPUT, node.display);
+            if (f != null) {
+                gui.show(f);
+            }
+        } catch (Throwable t) {
+            CraftTreeBuilder.LOGGER.error("[TREE] JEI show(focus) failed", t);
+        }
+    }
+
+    /** Фокус JEI на предмете (роль OUTPUT — «даёт», INPUT — «использует»). */
+    private IFocus<ItemStack> focus(RecipeIngredientRole role, ItemStack stack) {
+        if (stack == null || stack.isEmpty()) {
+            return null;
+        }
+        IIngredientType<ItemStack> type = runtime.getIngredientManager()
+                .getIngredientTypeChecked(ItemStack.class).orElse(null);
+        if (type == null) {
+            return null;
+        }
+        if (focusFactory == null) {
+            focusFactory = new mezz.jei.library.focus.FocusFactory(runtime.getIngredientManager());
+        }
+        return focusFactory.createFocus(role, type, stack);
+    }
+
+    @Override
+    public boolean mouseScrolled(double mouseX, double mouseY, double scrollX, double scrollY) {
+        // Колесо над развёрнутым окном «Излишек» — прокрутка списка, а не зум.
+        if (showLeftovers && loWinX >= 0 && mouseX >= loWinX && mouseX <= loWinX + loWinW
+                && mouseY >= loWinY && mouseY <= loWinY + loWinH) {
+            leftoverScroll += (int) (scrollY > 0 ? -1 : 1) * 1;
+            if (leftoverScroll < 0) leftoverScroll = 0;
+            return true;
+        }
+        float factor = scrollY > 0 ? 1.1f : 1 / 1.1f;
+        float newScale = Math.max(0.35f, Math.min(2.5f, scale * factor));
+        double wx = (mouseX / scale) + camX;
+        double wy = (mouseY / scale) + camY;
+        camX = wx - mouseX / newScale;
+        camY = wy - mouseY / newScale;
+        scale = newScale;
+        return true;
+    }
+
+    @Override
+    public boolean mouseDragged(double mouseX, double mouseY, int button, double dx, double dy) {
+        if (button == 0 && hovered == null) {
+            camX -= dx / scale;
+            camY -= dy / scale;
+            return true;
+        }
+        return super.mouseDragged(mouseX, mouseY, button, dx, dy);
+    }
+
+    private CraftNode nodeAtScreen(double mouseX, double mouseY) {
+        // screenX/screenY — итоговые экранные координаты из последнего кадра рендера
+        // (collectVisible), т.е. хит-тест совпадает с тем, что нарисовано.
+        // Идём в обратном порядке (дочерние узлы рисуются поверх родительских).
+        for (int i = drawList.size() - 1; i >= 0; i--) {
+            CraftNode n = drawList.get(i);
+            if (mouseX >= n.screenX && mouseX <= n.screenX + NODE_W * scale
+                    && mouseY >= n.screenY && mouseY <= n.screenY + NODE_H * scale) {
+                return n;
+            }
+        }
+        return null;
+    }
+
+    @Override
+    public boolean isPauseScreen() {
+        return false;
+    }
+}
