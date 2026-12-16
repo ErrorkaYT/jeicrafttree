@@ -424,7 +424,15 @@ public class CraftTreeScreen extends Screen {
                     case SMELTING, BLASTING -> new ItemStack(Items.FURNACE);
                     case SMOKING -> new ItemStack(Items.SMOKER);
                     case CAMPFIRE -> new ItemStack(Items.CAMPFIRE);
+                    // Кастомные категории (Create Mechanical Crafter, машины HBM и т.п.):
+                    // иконка = первый катализатор типа рецепта (IRecipeCatalystLookup.getItemStack()),
+                    // собранный при индексации в CraftTreeBuilder.catalystOf.
+                    case CUSTOM -> node.customIcon != null ? node.customIcon : ItemStack.EMPTY;
                 };
+                if (stationIcon.isEmpty()) {
+                    // У кастомной категории нет катализаторов — иконку типа не рисуем.
+                    stationIcon = ItemStack.EMPTY;
+                }
                 IIngredientRenderer<?> stationRenderer = rendererFor(stationIcon);
                 if (stationRenderer != null) {
                     g.pose().pushPose();
@@ -1082,15 +1090,21 @@ public class CraftTreeScreen extends Screen {
         }
         IRecipesGui gui = runtime.getRecipesGui();
         CraftTreeBuilder.Candidate c = node.chosen;
-        if (c != null && c.holder() != null) {
+        // RecipeRef (ТЗ, пункт 5): ванильная категория отдаёт RecipeHolder, кастомная
+        // (Create/HBM) — собственный объект рецепта; showRecipes(IRecipeCategory<T>,
+        // List<T>, List<IFocus<?>>) принимает оба варианта, тип T выводится из категории.
+        // Отдельного IRecipeManager.openRecipe в JEI 19.64.0.455 НЕТ — проверка по
+        // исходникам IRecipeManager.java: единственный публичный способ открыть
+        // точную страницу рецепта — IRecipesGui.showRecipes(...).
+        if (c != null && c.ref() != null && c.ref().recipe() != null) {
             try {
                 List<IFocus<?>> focuses = new ArrayList<>();
                 IFocus<ItemStack> of = focus(RecipeIngredientRole.OUTPUT, c.output());
                 if (of != null) {
                     focuses.add(of);
                 }
-                gui.showRecipes((mezz.jei.api.recipe.category.IRecipeCategory) c.category(),
-                        List.of(c.holder()), focuses);
+                gui.showRecipes((mezz.jei.api.recipe.category.IRecipeCategory) c.ref().category(),
+                        List.of(c.ref().recipe()), focuses);
                 return;
             } catch (Throwable t) {
                 CraftTreeBuilder.LOGGER.error("[TREE] JEI showRecipes failed — fallback на фокус", t);

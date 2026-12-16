@@ -6,15 +6,24 @@ import mezz.jei.api.gui.IRecipeLayoutDrawable;
 import mezz.jei.api.gui.buttons.IButtonState;
 import mezz.jei.api.gui.buttons.IIconButtonController;
 import mezz.jei.api.gui.builder.ITooltipBuilder;
+import mezz.jei.api.gui.ingredient.IRecipeSlotView;
+import mezz.jei.api.gui.ingredient.IRecipeSlotsView;
 import mezz.jei.api.gui.inputs.IJeiUserInput;
+import mezz.jei.api.recipe.RecipeIngredientRole;
 import mezz.jei.api.runtime.IJeiRuntime;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiGraphics;
 import net.minecraft.client.renderer.Rect2i;
 import net.minecraft.network.chat.Component;
 import net.minecraft.world.item.ItemStack;
+import org.apache.logging.log4j.LogManager;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
+
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
 
 /**
  * Контроллер кнопки «Посмотреть дерево рецептов» в колонке кнопок экрана рецепта JEI.
@@ -35,17 +44,25 @@ import org.jetbrains.annotations.Nullable;
 public final class CraftTreeButtonController implements IIconButtonController {
 
     /** Логотип мода — рисуется в drawExtras (см. ниже). */
+    private static final org.apache.logging.log4j.Logger LOGGER =
+            LogManager.getLogger("jeicrafttree");
+
     private static final net.minecraft.resources.ResourceLocation MOD_LOGO_ICON =
             net.minecraft.resources.ResourceLocation.fromNamespaceAndPath("jeicrafttree", "textures/gui/logo_icon.png");
 
     private final IRecipeLayoutDrawable<?> layout;
     @Nullable
     private final mezz.jei.api.gui.drawable.IDrawable icon;
+    /** Все OUTPUT-стеки рецепта (из слотов layout; для multi-output — несколько).
+     *  Цель дерева — outputs.get(0); полный список остаётся на случай future-расширений. */
+    private final List<ItemStack> outputs;
 
     public CraftTreeButtonController(IRecipeLayoutDrawable<?> layout,
-                                     mezz.jei.api.gui.drawable.IDrawable icon) {
+                                     mezz.jei.api.gui.drawable.IDrawable icon,
+                                     List<ItemStack> outputs) {
         this.layout = layout;
         this.icon = icon;
+        this.outputs = outputs == null ? List.of() : List.copyOf(outputs);
     }
 
     @Override
@@ -66,10 +83,14 @@ public final class CraftTreeButtonController implements IIconButtonController {
 
     @Override
     public boolean onPress(@NotNull IJeiUserInput input) {
-        // getRecipe() — подтверждён в IRecipeLayoutDrawable.java:146.
-        Object recipe = layout.getRecipe();
-        ItemStack target = resultOf(recipe);
+        // Цель: первый OUTPUT-стек из слотов layout (см. outputStacksOf); если слотов
+        // не было — fallback на результат рецепта (resultOf). runtime гарантированно
+        // не null: CraftTreeJeiPlugin.runtime заполняется в onRuntimeAvailable до
+        // создания layout'ов (JEI вызывает фабрики только после инициализации).
+        ItemStack target = outputs.isEmpty() ? resultOf(layout.getRecipe()) : outputs.get(0);
         if (target == null || target.isEmpty()) {
+            LOGGER.warn("[BTN] no target output for recipe {} — tree button does nothing",
+                    layout.getRecipe() == null ? "null" : layout.getRecipe().getClass().getName());
             return true;
         }
         IJeiRuntime runtime = CraftTreeJeiPlugin.runtime;
@@ -107,6 +128,57 @@ public final class CraftTreeButtonController implements IIconButtonController {
      * (есть только getRecipe(), IRecipeCategory.getSourceRecipeIds и т.п.),
      * а универсального API «результат рецепта» JEI не предоставляет.
      */
+    /**
+     * OUTPUT-стеки рецепта из слотов layout (ТЗ, пункт 2).
+     * Цепочка (все подписи сверены по исходникам JEI 19.64.0.455):
+     *  - IRecipeLayoutDrawable.getRecipeSlotsView() -> IRecipeSlotsView
+     *    (mezz/jei/api/gui/IRecipeLayoutDrawable.java:135, since 11.5.0);
+     *  - IRecipeSlotsView.getSlotViews() -> List<IRecipeSlotView>
+     *    (mezz/jei/api/gui/ingredient/IRecipeSlotsView.java, since 9.3.0);
+     *    ВНИМАНИЕ: в ТЗ метод назван getSlots() — фактическое имя в JEI 19.64.0
+     *    именно getSlotViews();
+     *  - IRecipeSlotView.getRole() == RecipeIngredientRole.OUTPUT
+     *    (mezz/jei/api/gui/ingredient/IRecipeSlotView.java, since 9.3.0);
+     *  - IRecipeSlotView.getItemStacks() -> Stream<ItemStack> (all variations,
+     *    since 11.1.1) + getDisplayedItemStack() (since 11.1.1) как запасной вариант.
+     * Стек дедуплицируется по предмету (Mechanical Crafting может класть один и
+     * тот же предмет в несколько слотов). При любой ошибке — пустой список,
+     * вызывающий код переключится на fallback resultOf(getRecipe()).
+     */
+    static List<ItemStack> outputStacksOf(IRecipeLayoutDrawable<?> layout) {
+        List<ItemStack> result = new ArrayList<>();
+        try {
+            IRecipeSlotsView slotsView = layout.getRecipeSlotsView();
+            if (slotsView == null) {
+                return result;
+            }
+            Set<net.minecraft.world.item.Item> seen = new HashSet<>();
+            for (IRecipeSlotView slot : slotsView.getSlotViews()) {
+                if (slot == null || slot.getRole() != RecipeIngredientRole.OUTPUT) {
+                    continue;
+                }
+                int before = result.size();
+                for (ItemStack stack : slot.getItemStacks().toList()) {
+                    if (stack != null && !stack.isEmpty() && seen.add(stack.getItem())) {
+                        result.add(stack.copy());
+                    }
+                }
+                if (result.size() == before) {
+                    // Слот с пустыми вариантами getItemStacks(): берём то, что рисуется сейчас.
+                    slot.getDisplayedItemStack().ifPresent(s -> {
+                        if (s != null && !s.isEmpty() && seen.add(s.getItem())) {
+                            result.add(s.copy());
+                        }
+                    });
+                }
+            }
+        } catch (Throwable t) {
+            LOGGER.warn("[BTN] failed to read OUTPUT slots from layout: {}", t.toString());
+            result.clear();
+        }
+        return result;
+    }
+
     static ItemStack resultOf(Object recipe) {
         // JEI 19.x (проверено по логу и mezz/jei/api/recipe/advanced/IRecipeLayoutDrawable.java):
         // getRecipe() возвращает RecipeHolder<T>, а не Recipe<?>. Разворачиваем через value().
