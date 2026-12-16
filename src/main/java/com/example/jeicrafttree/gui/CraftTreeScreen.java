@@ -203,7 +203,12 @@ public class CraftTreeScreen extends Screen {
         hovered = null;
         // Отметки «Сделано» — из FavoriteTreeStorage (сохраняются между перезапусками).
         doneIds = FavoriteTreeStorage.get().getCompleted(treeId);
-        refreshDoneFlags(root);
+        // Если отметки «Сделано» изменились (первое восстановление после открытия,
+        // перестройка дерева после ПКМ-циклирования) — пересчитываем Totals/Surplus:
+        // выполненные ветки не должны учитываться в «Итого к добыче» и «Излишках».
+        if (refreshDoneFlags(root)) {
+            CraftTreeBuilder.recalculateTotals(root, totals);
+        }
         collectVisible(root, mouseX, mouseY);
 
         // Рамка панели «Итого к добыче» — ОДИН раз за кадр (нужна для панелей и
@@ -305,15 +310,22 @@ public class CraftTreeScreen extends Screen {
                 && mouseY >= starY - 2 && mouseY <= starY + STAR_SIZE + 2;
     }
 
-    /** Проставляет node.done по сохранённым отметкам «Сделано». */
-    private void refreshDoneFlags(CraftNode node) {
+    /** Проставляет node.done по сохранённым отметкам «Сделано».
+     *  @return true, если у хотя бы одного узла флаг изменился — тогда нужно
+     *  пересчитать Totals (открытое дерево с сохранёнными отметками). */
+    private boolean refreshDoneFlags(CraftNode node) {
         if (node == null) {
-            return;
+            return false;
         }
-        node.done = doneIds.contains(nodeDoneId(node));
+        boolean stored = doneIds.contains(nodeDoneId(node));
+        boolean changed = node.done != stored;
+        node.done = stored;
         for (CraftNode c : node.children) {
-            refreshDoneFlags(c);
+            if (refreshDoneFlags(c)) {
+                changed = true;
+            }
         }
+        return changed;
     }
 
     /** nodeId = recipeId + "|" + outputItemId + "|" + pathHash (по ТЗ; pathHash — хэш цепочки предметов от корня). */
@@ -345,6 +357,10 @@ public class CraftTreeScreen extends Screen {
         boolean nowDone = !doneIds.contains(nodeId);
         FavoriteTreeStorage.get().markDone(treeId, nodeId, nowDone);
         node.done = nowDone;
+        // Галочка влияет на итоги: предмет и ВСЁ его поддерево исключаются из
+        // «Итого к добыче» и «Излишков». Totals — тот же экземпляр, что читает
+        // панель и TotalCostScreen, поэтому они обновляются сразу.
+        CraftTreeBuilder.recalculateTotals(root, totals);
     }
 
     /** F-бинд и звезда-кнопка: добавить/убрать текущее дерево в избранное. */

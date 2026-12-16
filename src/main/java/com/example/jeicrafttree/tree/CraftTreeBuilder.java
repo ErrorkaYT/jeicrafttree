@@ -433,6 +433,42 @@ public class CraftTreeBuilder {
      * по тегу ЦЕЛИКОМ и не привязана к конкретному предмету (deepslate iron ore и т.п.).
      * Иконка-представитель и имя хранятся в Totals.meta.
      */
+    /**
+     * Динамический пересчёт Totals/Surplus по текущим отметкам «Сделано» (node.done).
+     * Вызывается при клике по чекбоксу узла и при восстановлении сохранённых
+     * отметок — дерево НЕ перестраивается:
+     *  - узел с done == true пропускается ЦЕЛИКОМ: сам предмет и всё его поддерево
+     *    (всё, что нужно для создания этого предмета) не попадают ни в «Итого к добыче»
+     *    (base), ни в «Излишки» (surplus);
+     *  - лист (базовый материал, включая циклические узлы) добавляется через
+     *    addBaseNode с node.required — в required уже накоплен множитель по всей
+     *    цепочке (нужно = slotCount * crafts на каждом уровне), поэтому пересчёт
+     *    корректен без перестройки;
+     *  - крафт-узел добавляет свой leftover в surplus и рекурсивно обходит детей.
+     * Totals заполняется ЗАНОВО (totals.clear()) — старые строки (в т.ч. meta) удаляются.
+     */
+    public static void recalculateTotals(CraftNode root, Totals totals) {
+        totals.clear();
+        recalcNode(root, totals);
+    }
+
+    private static void recalcNode(CraftNode node, Totals totals) {
+        if (node == null || node.done) {
+            // «Сделано»: поддерево целиком исключается из итогов и излишков.
+            return;
+        }
+        if (node.isLeaf()) {
+            addBaseNode(node, totals, node.required);
+            return;
+        }
+        if (node.leftover > 0) {
+            totals.addSurplus(node.key.id(), node.leftover);
+        }
+        for (CraftNode c : node.children) {
+            recalcNode(c, totals);
+        }
+    }
+
     private static void addBaseNode(CraftNode node, Totals totals, long required) {
         if (node.tagKey != null) {
             ResourceLocation tagId = node.tagKey.location();
