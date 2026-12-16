@@ -1,5 +1,7 @@
 package com.example.jeicrafttree.tree;
 
+import mezz.jei.api.recipe.category.IRecipeCategory;
+import net.minecraft.resources.ResourceLocation;
 import net.minecraft.tags.TagKey;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
@@ -44,6 +46,25 @@ public class CraftNode {
     public long leftover;               // излишек выхода этого шага
     /** Индекс выбранного рецепта в recipeAlternatives (старт для ПКМ-циклирования). */
     public int chosenIndex = -1;
+
+    // ---- Ссылка на выбранный рецепт JEI (ТЗ, пункт 3; заполняется из chosen.ref()) ----
+    /** Категория JEI, к которой принадлежит выбранный рецепт (null — только у листьев). */
+    @Nullable
+    public IRecipeCategory<?> category;
+    /** Объект рецепта в Representation JEI (RecipeHolder для ванильных категорий,
+     *  собственный класс рецепта для кастомных категорий Create/HBM). */
+    @Nullable
+    public Object recipe;
+    /** Id рецепта в реестре (getSourceRecipeIds/getRegistryName), если категория дала его. */
+    @Nullable
+    public ResourceLocation recipeId;
+    /** ВСЕ выходы выбранного рецепта (роль OUTPUT). Для multi-output рецептов
+     *  (Create Mechanical Crafting, машины HBM) список может содержать несколько стеков. */
+    public List<ItemStack> outputs = List.of();
+    /** Иконка-катализатор категории (для CraftType.CUSTOM): первый catalyst
+     *  IRecipeCatalystLookup или null, если у категории нет катализаторов. */
+    @Nullable
+    public ItemStack customIcon;
 
     // Layout (мировые координаты левого-верхнего угла, вычисляет CraftTreeScreen)
     public float x, y;

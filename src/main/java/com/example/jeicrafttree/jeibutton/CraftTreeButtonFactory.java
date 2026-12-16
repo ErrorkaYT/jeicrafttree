@@ -8,25 +8,29 @@ import mezz.jei.api.recipe.advanced.IRecipeButtonControllerFactory;
 import net.minecraft.world.item.ItemStack;
 import org.jetbrains.annotations.Nullable;
 
+import java.util.List;
+
 /**
  * Фабрика кнопки дерева рецептов. Вызывается JEI для каждого создаваемого
- * IRecipeLayoutDrawable (RecipeLayoutWithButtons.create, строки 52–56:
- * «for (IRecipeButtonControllerFactory f : factories) { controller = f.createButtonController(layout);
- * if (controller != null) buttons.add(new IconButton(controller)) }»). Подтверждено
- * по исходникам JEI 19.64.0.455 (mezz/jei/gui/recipes/RecipeLayoutWithButtons.java).
+ * IRecipeLayoutDrawable (RecipeLayoutWithButtons.create: для каждого
+ * IRecipeButtonControllerFactory -> createButtonController(layout) -> IconButton).
+ * Подтверждено по исходникам JEI 19.64.0.455 (mezz/jei/gui/recipes/
+ * RecipeLayoutWithButtons.java; IRecipeButtonControllerFactory since 19.27.0).
  *
- * Сам интерфейс IRecipeButtonControllerFactory — since 19.27.0
- * (mezz/jei/api/recipe/advanced/IRecipeButtonControllerFactory.java),
- * у нас JEI 19.64.0.455 — API доступен.
+ * ТЗ (пункт 2): целевой ItemStack БОЛЬШЕ не берётся только из
+ * layout.getRecipe() через reflection-getResultItem — у рецептов HBM/Create
+ * он пуст или не соответствует реальным выходам, из-за чего кнопка не
+ * создавалась. Теперь цель извлекается из СЛОТОВ layout:
+ *   IRecipeLayoutDrawable.getRecipeSlotsView() (IRecipeLayoutDrawable.java:135,
+ *   since 11.5.0) -> IRecipeSlotsView.getSlotViews() (ВНИМАНИЕ: метод называется
+ *   getSlotViews(), не getSlots() — сверено с mezz/jei/api/gui/ingredient/
+ *   IRecipeSlotsView.java) -> фильтр slot.getRole() == RecipeIngredientRole.OUTPUT
+ *   -> slot.getItemStacks() (все варианты стека, since 11.1.1) /
+ *      slot.getDisplayedItemStack().
+ * Если OUTPUT-слотов нет — fallback на старый resultOf(getRecipe()), и только
+ * если и он пуст — кнопка не показывается (return null).
  */
 public final class CraftTreeButtonFactory implements IRecipeButtonControllerFactory {
-
-    /**
-     * Готовый IDrawable иконки: IGuiHelper.createDrawable(ResourceLocation, u, v, w, h)
-     * — публичный API JEI (mezz/jei/api/helpers/IGuiHelper.java): рисует область
-     * текстуры без ITEM-рендеринга. Кнопка JEI — 16x16, logo_icon.png — 16x16.
-     */
-    private final IDrawable icon;
 
     /**
      * icon = null: IGuiHelper.createDrawable(ResourceLocation,...) на этом билде даёт
@@ -38,21 +42,35 @@ public final class CraftTreeButtonFactory implements IRecipeButtonControllerFact
         this.icon = null;
     }
 
+    /** Готовый IDrawable иконки (см. конструктор). */
+    private final IDrawable icon;
+
     @Nullable
     @Override
     public <T> IIconButtonController createButtonController(IRecipeLayoutDrawable<T> recipeLayoutDrawable) {
-        Object recipe = recipeLayoutDrawable.getRecipe();
-        ItemStack result = CraftTreeButtonController.resultOf(recipe);
+        // 1) Основной путь: OUTPUT-слоты layout (работает для ЛЮБЫХ категорий JEI —
+        //    и ванильных, и Create, и HBM: слоты заполняет сама категория в setRecipe).
+        List<ItemStack> outputs = CraftTreeButtonController.outputStacksOf(recipeLayoutDrawable);
+        if (outputs.isEmpty()) {
+            // 2) Fallback: результат рецепта (ванильный Recipe.getResultItem / reflection).
+            ItemStack result = CraftTreeButtonController.resultOf(recipeLayoutDrawable.getRecipe());
+            if (result == null || result.isEmpty()) {
+                if (DEBUG) {
+                    LOGGER.debug("createButtonController: no OUTPUT slots and no result for recipe {}",
+                            recipeLayoutDrawable.getRecipe() == null ? "null"
+                                    : recipeLayoutDrawable.getRecipe().getClass().getName());
+                }
+                return null; // ни выходов, ни результата — кнопку не показываем
+            }
+            outputs = List.of(result);
+        }
         if (DEBUG) {
-            LOGGER.debug("createButtonController: recipe={} result={}",
-                    recipe == null ? "null" : recipe.getClass().getName(),
-                    result == null ? "null" : result.getDisplayName().getString());
+            LOGGER.debug("createButtonController: recipe={} outputs={}",
+                    recipeLayoutDrawable.getRecipe() == null ? "null"
+                            : recipeLayoutDrawable.getRecipe().getClass().getName(),
+                    outputs.stream().map(ItemStack::getDisplayName).toList());
         }
-        // Показываем кнопку только если у рецепта есть результат-предмет.
-        if (result == null || result.isEmpty()) {
-            return null;
-        }
-        return new CraftTreeButtonController(recipeLayoutDrawable, icon);
+        return new CraftTreeButtonController(recipeLayoutDrawable, icon, outputs);
     }
 
     /** Отладка: -Djeicrafttree.debug=true. */

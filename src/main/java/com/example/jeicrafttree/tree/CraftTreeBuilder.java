@@ -1,14 +1,19 @@
 package com.example.jeicrafttree.tree;
 
+import mezz.jei.api.ingredients.IIngredientSupplier;
+import mezz.jei.api.ingredients.ITypedIngredient;
 import mezz.jei.api.recipe.IRecipeCategoriesLookup;
 import mezz.jei.api.recipe.IRecipeLookup;
 import mezz.jei.api.recipe.IRecipeManager;
+import mezz.jei.api.recipe.RecipeIngredientRole;
+import mezz.jei.api.recipe.RecipeType;
 import mezz.jei.api.recipe.category.IRecipeCategory;
 import mezz.jei.api.runtime.IJeiRuntime;
 import net.minecraft.core.RegistryAccess;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.network.chat.Component;
 import net.minecraft.resources.ResourceLocation;
+import net.minecraft.tags.TagKey;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
@@ -25,8 +30,10 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -34,28 +41,52 @@ import java.util.Set;
 import java.util.TreeMap;
 
 /**
- * Рекурсивный построитель дерева крафта поверх публичного JEI-рантайма.
+ * Рекурсивный построитель дерева крафта поверх публичного JEI-рантайма (19.64.0.455).
  *
- * Источники рецептов (подтверждено по JAR/исходникам jei-1.21.1-neoforge-19.64.0.455):
- *  - IJeiRuntime.getRecipeManager();
- *  - IRecipeManager.createRecipeCategoryLookup() -> IRecipeCategoriesLookup.get();
- *  - IRecipeManager.createRecipeLookup(RecipeType) -> IRecipeLookup.get();
- *  - IRecipeCategory.getRecipeType().getUid() — id типа рецепта (RecipeType.getUid());
- *  - IRecipeCategory.getSourceRecipeIds(T) — id рецепта в реестре.
+ * ТЗ (обновление): индексация НЕ ограничена ванильными типами рецептов — обходятся
+ * ВСЕ категории JEI, включая кастомные (Create mechanical_crafting/cutting/pressing/
+ * milling/crushing, машины HBM и т.п.).
  *
- * ТЗ, пункт 1: индексируются ТОЛЬКО ванильные типы рецептов
- * minecraft:crafting / smelting / blasting / smoking / campfire_cooking.
- * Категория топлива JEI (RecipeTypes.FUELING = "minecraft:fuel", FurnaceFuelCategory)
- * отсекается фильтром по uid. У рецептов плавки (AbstractCookingRecipe) берётся
- * единственный вход-ингредиент из vanilla Recipe.getIngredients() — топливо в рецепте
- * не хранится и не учитывается.
+ * Источники рецептов и ингредиенты (все подписи сверены по исходникам JEI
+ * 19.64.0.455 в workspace):
+ *  - IJeiRuntime.getRecipeManager() — mezz/jei/api/runtime/IJeiRuntime.java;
+ *  - IRecipeManager.createRecipeCategoryLookup() -> IRecipeCategoriesLookup
+ *    .includeHidden().get() — Stream<IRecipeCategory<?>> (mezz/jei/api/recipe/
+ *    IRecipeCategoriesLookup.java, since 9.5.0);
+ *  - IRecipeCategory.getRecipeType() — RecipeType<T> (mezz/jei/api/recipe/category/
+ *    IRecipeCategory.java:26);
+ *  - IRecipeManager.createRecipeLookup(RecipeType) -> IRecipeLookup.includeHidden().get()
+ *    — Stream<R> (mezz/jei/api/recipe/IRecipeLookup.java, since 9.5.0);
+ *  - IRecipeManager.getRecipeIngredients(IRecipeCategory<T>, T) -> IIngredientSupplier
+ *    (mezz/jei/api/recipe/IRecipeManager.java, since 19.9.0) — реализация
+ *    mezz/jei/library/util/IngredientSupplierHelper вызывает category.setRecipe(...)
+ *    на headless-билдере, т.е. работает ЛЮБОЮ категорию;
+ *  - IIngredientSupplier.getIngredients(RecipeIngredientRole.INPUT/OUTPUT)
+ *    -> List<ITypedIngredient<?>> (mezz/jei/api/ingredients/IIngredientSupplier.java,
+ *    since 19.9.0); ITypedIngredient.getItemStack() -> Optional<ItemStack>;
+ *  - IRecipeManager.createRecipeCatalystLookup(RecipeType).getItemStack()
+ *    -> Stream<ItemStack> (mezz/jei/api/recipe/IRecipeCatalystLookup.java, since 11.1.1)
+ *    — иконка типа рецепта у узлов кастомных категорий.
  *
- * ТЗ, пункт 2: входы одного слота vanilla Recipe (Ingredient.getItems()) могут
- * содержать несколько стеков (тег). Выбирается ОДИН канонический стек (предпочтительно
- * namespace minecraft), полный список хранится в Slot.alternatives -> CraftNode.alternatives.
+ * ВАЖНО про теги: IIngredientSupplier не несёт TagKey (в 19.64.0 slot-билдер
+ * теги не хранит — проверено по mezz/jei/library/gui/recipes/supplier/builder/
+ * IngredientSupplierBuilder.java). Поэтому для ванильных RecipeHolder входы
+ * берутся из vanilla Recipe.getIngredients() (Ingredient.TagValue даёт tagKey —
+ * он нужен Totals для агрегации по тегу руды), а для кастомных рецептов модов —
+ * из supplier.getIngredients(INPUT). Выходы (OUTPUT) для ВСЕХ рецептов берутся
+ * из supplier — это покрывает multi-output (Create Mechanical Crafting, HBM).
  *
- * ТЗ, пункт 3: expand() рекурсивно строит уровни; в Totals попадают только листья.
- * Защита от циклов: Set ключей на текущем пути + лимит глубины.
+ * Фильтрация категорий (ТЗ, пункт 4):
+ *  - uid содержит "fuel" (JEI-топливо minecraft:fuel и mod-топливные категории);
+ *  - uid содержит "info" (jei:information и другие информационные категории);
+ *  - recipeType == null / пустой uid;
+ *  - рецепты без единого OUTPUT-стекa (в т.ч. категории, где только CATALYST).
+ *
+ * Приоритет кандидатов (в стиле JEI Plus Plus «preferredRecipe»): ванильные
+ * крафт/плавка прежде кастомных категорий; альтернативы сохраняются для
+ * ПКМ-переключения (recipeAlternatives).
+ *
+ * Защита от циклов: Set ключей на текущем пути + leadsToPathCycle + лимит глубины.
  */
 public class CraftTreeBuilder {
 
@@ -66,43 +97,40 @@ public class CraftTreeBuilder {
 
     private static final int MAX_DEPTH = 48;
 
-    /** Тип рецепта: определяет иконку узла (сетка крафта / печь / коптильня / костёр). */
-    public enum CraftType { CRAFTING, SMELTING, BLASTING, SMOKING, CAMPFIRE }
-
-    /** Разрешённые uid типов рецептов (ТЗ, пункт 1). Топливо и модовые категории исключены. */
-    private static final Set<ResourceLocation> ALLOWED_TYPE_UIDS = Set.of(
-            ResourceLocation.fromNamespaceAndPath("minecraft", "crafting"),
-            ResourceLocation.fromNamespaceAndPath("minecraft", "smelting"),
-            ResourceLocation.fromNamespaceAndPath("minecraft", "blasting"),
-            ResourceLocation.fromNamespaceAndPath("minecraft", "smoking"),
-            ResourceLocation.fromNamespaceAndPath("minecraft", "campfire_cooking"));
+    /** Тип рецепта: определяет иконку узла (сетка крафта / печь / коптильня / костёр / катализатор категории). */
+    public enum CraftType { CRAFTING, SMELTING, BLASTING, SMOKING, CAMPFIRE, CUSTOM }
 
     /**
      * Один входной слот рецепта: канонический стек + ВСЕ альтернативы (тег, развёрнутый
      * в List&lt;ItemStack&gt;) + тег, если ингредиент задан через тег (иначе null).
-     * Аналог «getItemStacks()» из EMI — здесь Ingredient.getItems().
+     * Аналог «getItemStacks()» из EMI — здесь Ingredient.getItems() (ваниль) или
+     * ITypedIngredient.getItemStack() (поставщик JEI).
      */
     public record Slot(ItemStack canonical, List<ItemStack> alternatives,
-                       @Nullable net.minecraft.tags.TagKey<net.minecraft.world.item.Item> tagKey) {}
+                       @Nullable TagKey<Item> tagKey) {}
 
     /**
-     * Кандидат рецепта для выхода: тип, категория и рецепт JEI, holder (RecipeHolder —
-     * им JEI оперирует в IRecipesGui.showRecipes), входы, выход.
+     * Кандидат рецепта для выхода (ТЗ, пункт 1): тип, unified-ссылка RecipeRef
+     * (категория + объект рецепта + RecipeType + id), входы, ВСЕ выходы,
+     * канонический выход, заголовок категории, sourceId и иконка-катализатор
+     * для кастомных категорий.
      */
     public record Candidate(
             CraftType type,
-            IRecipeCategory<?> category,
-            Recipe<?> recipe,
-            RecipeHolder<?> holder,
+            RecipeRef ref,
             List<Slot> inputs,
+            List<ItemStack> outputs,
             ItemStack output,
             Component title,
-            String sourceId) {}
+            String sourceId,
+            @Nullable ItemStack catalystIcon) {}
 
     private final IRecipeManager recipeManager;
     /** индекс: предмет-выход -> все рецепты-кандидаты (строится один раз). */
     private final Map<IngKey, List<Candidate>> index = new HashMap<>();
     private boolean indexed = false;
+    /** Дедуп одних и тех же объектов рецептов между категориями (identity). */
+    private final Set<Object> seenRecipes = Collections.newSetFromMap(new IdentityHashMap<>());
 
     public CraftTreeBuilder(IJeiRuntime runtime) {
         this.recipeManager = runtime.getRecipeManager(); // JEI: IJeiRuntime.getRecipeManager()
@@ -122,84 +150,245 @@ public class CraftTreeBuilder {
                 new HashSet<>(), 0, totals, recipeOverrides, stackOverrides, null);
     }
 
-    // ---------- индексация рецептов ----------
+    // ---------- индексация рецептов (ВСЕ категории JEI) ----------
 
+    @SuppressWarnings({"unchecked", "rawtypes"})
     private void ensureIndexed() {
         if (indexed) {
             return;
         }
         indexed = true;
+        long started = System.currentTimeMillis();
         Map<String, Integer> indexedCounts = new TreeMap<>();
         int skippedCategories = 0;
-        boolean skippedFuel = false;
+        int skippedFuel = 0;
+        int skippedInfo = 0;
+        int skippedNoOutput = 0;
+        int errors = 0;
 
-        // IRecipeManager.createRecipeCategoryLookup() — подтверждено в JAR.
-        IRecipeCategoriesLookup categories = recipeManager.createRecipeCategoryLookup();
+        // IRecipeManager.createRecipeCategoryLookup().includeHidden() — подтверждено
+        // (IRecipeManager.java:55, IRecipeCategoriesLookup.includeHidden() since 9.5.0).
+        final IRecipeCategoriesLookup categories;
+        try {
+            categories = recipeManager.createRecipeCategoryLookup().includeHidden();
+        } catch (Throwable t) {
+            LOGGER.error("[TREE-INDEX] createRecipeCategoryLookup failed", t);
+            return;
+        }
+
         for (IRecipeCategory<?> category : categories.get().toList()) {
             IRecipeCategory raw = (IRecipeCategory) category;
-            // RecipeType.getUid() — публичный API JEI; для ванильных типов равен uid
-            // ванильного RecipeType (minecraft:crafting, minecraft:smelting, ...).
-            // Всё остальное (в т.ч. JEI-топливо minecraft:fuel) пропускается.
-            ResourceLocation uid = raw.getRecipeType().getUid();
-            if (!ALLOWED_TYPE_UIDS.contains(uid)) {
+            RecipeType<?> type;
+            ResourceLocation uid;
+            try {
+                type = raw.getRecipeType();               // IRecipeCategory.getRecipeType()
+                uid = type == null ? null : type.getUid(); // RecipeType.getUid()
+            } catch (Throwable t) {
                 skippedCategories++;
-                if (uid.getPath().contains("fuel")) {
-                    skippedFuel = true;
+                if (DEBUG) {
+                    LOGGER.warn("[TREE-INDEX] category {} broke on getRecipeType: {}",
+                            category.getClass().getName(), t.toString());
                 }
                 continue;
             }
-            // IRecipeManager.createRecipeLookup(RecipeType) — подтверждено в JAR.
-            // Для ванильных категорий элементы — RecipeHolder<R>.
-            IRecipeLookup lookup = recipeManager.createRecipeLookup(raw.getRecipeType());
-            for (Object recipe : lookup.get().toList()) {
-                indexRecipe(raw, recipe, indexedCounts);
+            if (type == null || uid == null || uid.getPath().isEmpty()) {
+                skippedCategories++;
+                continue;
+            }
+            // Фильтры (ТЗ, пункт 4): топливо и информационные категории.
+            String uidStr = uid.toString();
+            if (uid.getPath().contains("fuel")) {
+                skippedFuel++;
+                continue;
+            }
+            if (uidStr.contains("info")) {
+                skippedInfo++;
+                continue;
+            }
+
+            List recipes;
+            try {
+                // IRecipeManager.createRecipeLookup(RecipeType).includeHidden().get()
+                // — Stream<R>; для ванильных типов элементы RecipeHolder<R>,
+                // для кастомных — объекты рецептов категории (Create/HBM).
+                IRecipeLookup lookup = recipeManager.createRecipeLookup(type);
+                recipes = lookup.includeHidden().get().toList();
+            } catch (Throwable t) {
+                skippedCategories++;
+                if (DEBUG) {
+                    LOGGER.warn("[TREE-INDEX] lookup failed for {}: {}", uidStr, t.toString());
+                }
+                continue;
+            }
+
+            for (Object recipeObj : recipes) {
+                if (recipeObj == null || !seenRecipes.add(recipeObj)) {
+                    continue;
+                }
+                try {
+                    if (!indexRecipe(raw, type, recipeObj, indexedCounts)) {
+                        skippedNoOutput++;
+                    }
+                } catch (Throwable t) {
+                    errors++;
+                    if (DEBUG) {
+                        LOGGER.warn("[TREE-INDEX] recipe {} in {} failed: {}",
+                                recipeObj.getClass().getName(), uidStr, t.toString());
+                    }
+                }
             }
         }
         if (DEBUG) {
-            LOGGER.info("[TREE-INDEX] recipes indexed per type: {}; skipped other categories: {}"
-                    + " (включая топливо: {})",
-                    indexedCounts, skippedCategories, skippedFuel);
+            LOGGER.info("[TREE-INDEX] {} за {} мс: recipes by type: {}; skipped categories: {}"
+                            + " (fuel: {}, info: {}), recipes без OUTPUT: {}, ошибок: {}",
+                    index.values().stream().mapToInt(List::size).sum(),
+                    System.currentTimeMillis() - started,
+                    indexedCounts, skippedCategories, skippedFuel, skippedInfo,
+                    skippedNoOutput /*recipes without OUTPUT*/, errors);
         }
     }
 
+    /**
+     * @return true — рецепт проиндексирован (есть хотя бы один OUTPUT-стек);
+     *         false — пропущен (нет OUTPUT / поставщик недоступен для не-ванильного).
+     */
     @SuppressWarnings({"unchecked", "rawtypes"})
-    private void indexRecipe(IRecipeCategory<?> category, Object recipeObj,
-                             Map<String, Integer> indexedCounts) {
-        if (!(recipeObj instanceof RecipeHolder<?> holder)) {
-            return;
-        }
-        Recipe<?> recipe = holder.value();
-        CraftType type;
-        if (recipe instanceof CraftingRecipe) {
-            type = CraftType.CRAFTING;
-        } else if (recipe instanceof SmeltingRecipe) {
-            type = CraftType.SMELTING;
-        } else if (recipe instanceof BlastingRecipe) {
-            type = CraftType.BLASTING;
-        } else if (recipe instanceof SmokingRecipe) {
-            type = CraftType.SMOKING;
-        } else if (recipe instanceof CampfireCookingRecipe) {
-            type = CraftType.CAMPFIRE;
-        } else {
-            return; // не ванильный рецепт допустимого типа — пропускаем
-        }
-
-        ItemStack output;
+    private boolean indexRecipe(IRecipeCategory category, RecipeType<?> type, Object recipeObj,
+                                Map<String, Integer> indexedCounts) {
+        // ---- 1. Выходы: IIngredientSupplier.getIngredients(OUTPUT) (ТЗ, пункт 1) ----
+        // getRecipeIngredients(IRecipeCategory<T>, T) — since 19.9.0; внутри вызывает
+        // category.setRecipe(builder, recipe, FocusGroup.EMPTY) — работает для ЛЮБОЙ категории.
+        IIngredientSupplier supplier = null;
         try {
-            output = recipe.getResultItem(RegistryAccess.EMPTY);
+            supplier = recipeManager.getRecipeIngredients(category, recipeObj);
         } catch (Throwable t) {
-            return;
-        }
-        if (output == null || output.isEmpty()) {
-            return;
+            // Поставщик не нужен, если рецепт ванильный (output возьмём из Recipe).
+            if (!(recipeObj instanceof RecipeHolder)) {
+                return false;
+            }
         }
 
-        // Входы берём из самого рецепта (Recipe.getIngredients()), а не из JEI-поставщика:
-        // только так видна структура слотов и список альтернатив тега (Ingredient.getItems()).
-        // У AbstractCookingRecipe (плавка) список входов = РОВНО один вход-материал:
-        // топливо в Recipe не входит, а JEI-категория топлива отсечена фильтром uid выше.
+        List<ItemStack> outputs = supplierOutputs(supplier);
+        Recipe<?> vanilla = null;
+        if (recipeObj instanceof RecipeHolder<?> holder) {
+            vanilla = holder.value();
+        } else if (recipeObj instanceof Recipe<?> r) {
+            vanilla = r;
+        }
+        if (outputs.isEmpty() && vanilla != null) {
+            try {
+                ItemStack result = vanilla.getResultItem(RegistryAccess.EMPTY);
+                if (result != null && !result.isEmpty()) {
+                    outputs = List.of(result.copy());
+                }
+            } catch (Throwable ignore) {
+                // Результат ванильного рецепта без провайдера реестра — не индексируем.
+            }
+        }
+        // Рецепт/категория без OUTPUT-стекa не может быть целью дерева — исключаем
+        // (покрывает и «только CATALYST»-категории, ТЗ пункт 4).
+        if (outputs.isEmpty()) {
+            return false;
+        }
+
+        // ---- 2. Входы ----
+        List<Slot> inputs;
+        if (vanilla != null) {
+            // Ванильный путь: recipe.getIngredients() сохраняет TagValue -> tagKey
+            // (нужно Totals для агрегации по тегу руды; поставщик тегов не несёт).
+            inputs = vanillaSlots(vanilla);
+        } else {
+            inputs = supplierInputs(supplier);
+        }
+
+        // ---- 3. Тип рецепта и иконка ----
+        CraftType craftType = craftTypeOf(vanilla);
+        ResourceLocation typeUid = null;
+        try {
+            typeUid = type.getUid();
+        } catch (Throwable ignore) {
+        }
+        @Nullable ItemStack catalystIcon = null;
+        if (craftType == null) {
+            craftType = CraftType.CUSTOM;
+            catalystIcon = catalystOf(type); // IRecipeCatalystLookup.getItemStack()
+        }
+
+        // ---- 4. RecipeRef + индексация по КАЖДОМУ выходу ----
+        ResourceLocation registryId = registryIdOf(category, recipeObj);
+        RecipeRef ref = new RecipeRef(category, recipeObj, type, registryId);
+        String sourceId = registryId != null ? registryId.toString() : "unknown";
+        Component title;
+        try {
+            title = category.getTitle();
+        } catch (Throwable t) {
+            title = Component.literal(typeUid != null ? typeUid.toString() : "recipe");
+        }
+
+        String label = typeUid != null ? typeUid.toString() : "unknown";
+        for (ItemStack out : outputs) {
+            if (out == null || out.isEmpty()) {
+                continue;
+            }
+            Candidate candidate = new Candidate(craftType, ref, inputs, outputs,
+                    out.copy(), title, sourceId, catalystIcon);
+            index.computeIfAbsent(IngKey.of(out), k -> new ArrayList<>()).add(candidate);
+        }
+        indexedCounts.merge(label, 1, Integer::sum);
+        return true;
+    }
+
+    /** OUTPUT-стеки поставщика JEI (пустые/не-ItemStack отбрасываются). */
+    private static List<ItemStack> supplierOutputs(@Nullable IIngredientSupplier supplier) {
+        List<ItemStack> result = new ArrayList<>();
+        if (supplier == null) {
+            return result;
+        }
+        List<ITypedIngredient<?>> typed;
+        try {
+            typed = supplier.getIngredients(RecipeIngredientRole.OUTPUT);
+        } catch (Throwable t) {
+            return result;
+        }
+        for (ITypedIngredient<?> ingredient : typed) {
+            ItemStack stack = ingredient == null ? null : ingredient.getItemStack().orElse(null);
+            if (stack != null && !stack.isEmpty()) {
+                result.add(stack.copy());
+            }
+        }
+        return result;
+    }
+
+    /** INPUT-стеки поставщика JEI (кастомные категории: Create, HBM). CATALYST — другая роль, отсечён. */
+    private static List<Slot> supplierInputs(@Nullable IIngredientSupplier supplier) {
         List<Slot> slots = new ArrayList<>();
-        for (Ingredient ingredient : recipe.getIngredients()) {
+        if (supplier == null) {
+            return slots;
+        }
+        List<ITypedIngredient<?>> typed;
+        try {
+            typed = supplier.getIngredients(RecipeIngredientRole.INPUT);
+        } catch (Throwable t) {
+            return slots;
+        }
+        for (ITypedIngredient<?> ingredient : typed) {
+            ItemStack stack = ingredient == null ? null : ingredient.getItemStack().orElse(null);
+            if (stack == null || stack.isEmpty()) {
+                continue;
+            }
+            slots.add(new Slot(stack.copy(), List.of(stack.copy()), null));
+        }
+        return slots;
+    }
+
+    /** Входы ванильного рецепта: Ingredient.getItems() + TagValue -> tagKey (как раньше). */
+    private static List<Slot> vanillaSlots(Recipe<?> recipe) {
+        List<Slot> slots = new ArrayList<>();
+        List<Ingredient> ingredients = recipe.getIngredients();
+        if (ingredients == null) {
+            return slots;
+        }
+        for (Ingredient ingredient : ingredients) {
             if (ingredient == null) {
                 continue;
             }
@@ -218,28 +407,60 @@ public class CraftTreeBuilder {
             }
             slots.add(new Slot(canonicalOf(stacks), List.copyOf(stacks), tagOf(ingredient)));
         }
-
-        String sourceId = sourceIdOf(category, recipeObj);
-        Component title;
-        try {
-            title = category.getTitle();
-        } catch (Throwable t) {
-            title = Component.literal(uidLabel(type));
-        }
-
-        Candidate candidate = new Candidate(type, category, recipe, holder, slots, output.copy(), title, sourceId);
-        index.computeIfAbsent(IngKey.of(output), k -> new ArrayList<>()).add(candidate);
-        indexedCounts.merge(uidLabel(type), 1, Integer::sum);
+        return slots;
     }
 
-    private static String uidLabel(CraftType type) {
-        return switch (type) {
-            case CRAFTING -> "minecraft:crafting";
-            case SMELTING -> "minecraft:smelting";
-            case BLASTING -> "minecraft:blasting";
-            case SMOKING -> "minecraft:smoking";
-            case CAMPFIRE -> "minecraft:campfire_cooking";
-        };
+    /** CraftType ванильного рецепта по классу; null — если рецепт не ванильный (=> CUSTOM). */
+    @Nullable
+    private static CraftType craftTypeOf(@Nullable Recipe<?> recipe) {
+        if (recipe instanceof CraftingRecipe) {
+            return CraftType.CRAFTING;
+        }
+        if (recipe instanceof SmeltingRecipe) {
+            return CraftType.SMELTING;
+        }
+        if (recipe instanceof BlastingRecipe) {
+            return CraftType.BLASTING;
+        }
+        if (recipe instanceof SmokingRecipe) {
+            return CraftType.SMOKING;
+        }
+        if (recipe instanceof CampfireCookingRecipe) {
+            return CraftType.CAMPFIRE;
+        }
+        return null;
+    }
+
+    /** Первый катализатор типа рецепта — иконка узла для кастомных категорий (Create/HBM). */
+    @Nullable
+    private ItemStack catalystOf(RecipeType<?> type) {
+        try {
+            // IRecipeManager.createRecipeCatalystLookup(RecipeType<?>) — JAR;
+            // IRecipeCatalystLookup.includeHidden().getItemStack() -> Stream<ItemStack> (since 11.1.1).
+            return recipeManager.createRecipeCatalystLookup(type).includeHidden()
+                    .getItemStack()
+                    .filter(s -> s != null && !s.isEmpty())
+                    .findFirst()
+                    .orElse(null);
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    @Nullable
+    private static ResourceLocation registryIdOf(IRecipeCategory category, Object recipe) {
+        try {
+            // IRecipeCategory.getSourceRecipeIds(T) — since 19.64.0; getRegistryName(T) — since 9.3.0.
+            List<ResourceLocation> ids = category.getSourceRecipeIds(recipe);
+            if (ids != null && !ids.isEmpty()) {
+                return ids.get(0);
+            }
+            return category.getRegistryName(recipe);
+        } catch (Throwable ignore) {
+            // Некоторые категории бросают на синтетических рецептах — id не критичен.
+            return null;
+        }
     }
 
     /**
@@ -248,7 +469,7 @@ public class CraftTreeBuilder {
      * структура подтверждена по merged-jar NeoForge 21.1.238. Иначе null.
      */
     @Nullable
-    private static net.minecraft.tags.TagKey<net.minecraft.world.item.Item> tagOf(Ingredient ingredient) {
+    private static TagKey<Item> tagOf(Ingredient ingredient) {
         try {
             for (Ingredient.Value v : ingredient.getValues()) {
                 if (v instanceof Ingredient.TagValue tagValue) {
@@ -281,31 +502,12 @@ public class CraftTreeBuilder {
         return firstNonVanilla != null ? firstNonVanilla : stacks.get(0);
     }
 
-    @SuppressWarnings({"unchecked", "rawtypes"})
-    private String sourceIdOf(IRecipeCategory<?> category, Object recipe) {
-        try {
-            IRecipeCategory raw = (IRecipeCategory) category;
-            // IRecipeCategory.getSourceRecipeIds(T) — default-метод, подтверждён в JAR.
-            List<ResourceLocation> ids = raw.getSourceRecipeIds(recipe);
-            if (ids != null && !ids.isEmpty()) {
-                return ids.get(0).toString();
-            }
-            ResourceLocation rn = raw.getRegistryName(recipe);
-            if (rn != null) {
-                return rn.toString();
-            }
-        } catch (Throwable ignore) {
-            // Некоторые категории JEI бросают на незарегистрированных рецептах; fallback ниже.
-        }
-        return "unknown";
-    }
-
     // ---------- рекурсивное построение дерева ----------
 
     /**
      * Узел = один шаг рецепта: выход + required; входы рецепта — дочерние узлы
-     * следующего уровня (не плоский список). Лист (нет рецепта) добавляется в Totals
-     * один раз, с множителем по всей цепочке (например, самородки x108, а не x27/x3).
+     * следующего уровня. Лист (нет рецепта) добавляется в Totals один раз,
+     * с множителем по всей цепочке.
      */
     private CraftNode expand(IngKey key, long required, Slot slot, Set<IngKey> path, int depth,
                              Totals totals, Map<IngKey, Integer> recipeOverrides,
@@ -317,8 +519,7 @@ public class CraftTreeBuilder {
 
         // Вариант ПРЕДМЕТА (тег): показываем один канонический стак, остальные —
         // в node.alternatives; выбранный ПКМ-циклированием меняет и фактический ключ
-        // узла (дерево пересобирается под выбранный предмет). tagKey хранится на узле —
-        // Totals для таких листьев агрегирует по тегу ЦЕЛИКОМ, а не по deepslate-предмету.
+        // узла (дерево пересобирается под выбранный предмет).
         if (slot != null && slot.alternatives() != null && !slot.alternatives().isEmpty()) {
             node.alternatives = slot.alternatives();
             node.tagKey = slot.tagKey();
@@ -328,11 +529,11 @@ public class CraftTreeBuilder {
                 node.display = chosenStack.copy();
                 IngKey selKey = IngKey.of(chosenStack);
                 if (!selKey.equals(node.key)) {
-                    node.key = selKey; // рецептура ищется уже для выбранного предмета
+                    node.key = selKey;
                 }
             }
             // Тег: если для выбранного варианта рецепта нет, ищем рецепт по ЛЮБОМУ
-            // другому элементу тега (а не только по конкретному предмету-канонике).
+            // другому элементу тега.
             if (node.tagKey != null && index.get(node.key) == null) {
                 for (ItemStack alt : node.alternatives) {
                     if (alt == null || alt.isEmpty()) {
@@ -349,7 +550,6 @@ public class CraftTreeBuilder {
             }
         }
 
-        // Лимит глубины: защита от взрыва. Предмет всё равно базовый материал -> в Totals.
         if (depth >= MAX_DEPTH) {
             node.cycle = true;
             addBaseNode(node, totals, required);
@@ -359,31 +559,30 @@ public class CraftTreeBuilder {
         List<Candidate> alts = index.get(node.key);
         if (alts == null || alts.isEmpty() || path.contains(node.key)) {
             // ЛИСТ: рецепта нет, либо ключ уже посещён на текущей ветке (цикл).
-            // Базовый материал «добыть» — ОБЯЗАТЕЛЬНО в Totals с полным множителем.
             node.cycle = path.contains(node.key);
             addBaseNode(node, totals, required);
             return node;
         }
 
-        node.recipeAlternatives = alts;
-        // Выбор рецепта: старт с явного выбора пользователя (ПКМ), иначе 0. Кандидат,
-        // который своим выходом/входами ведёт к уже посещённому предку текущей ветки
-        // (слиток -> блок -> слиток), ИСКЛЮЧАЕТСЯ: берём следующий вариант (плавку руды).
+        // Приоритет (JEI Plus Plus «preferredRecipe»): ванильные крафт/плавка прежде
+        // кастомных категорий; порядок стабилен, альтернативы сохраняются для ПКМ.
+        List<Candidate> ordered = prioritize(alts);
+        node.recipeAlternatives = ordered;
+
         int start = recipeOverrides.containsKey(node.key)
-                ? clamp(recipeOverrides.get(node.key), alts.size()) : 0;
+                ? clamp(recipeOverrides.get(node.key), ordered.size()) : 0;
         Candidate chosen = null;
         int chosenIdx = -1;
-        for (int i = 0; i < alts.size(); i++) {
-            int idx = (start + i) % alts.size();
-            if (!leadsToPathCycle(alts.get(idx), path, node.key)) {
-                chosen = alts.get(idx);
+        for (int i = 0; i < ordered.size(); i++) {
+            int idx = (start + i) % ordered.size();
+            if (!leadsToPathCycle(ordered.get(idx), path, node.key)) {
+                chosen = ordered.get(idx);
                 chosenIdx = idx;
                 break;
             }
         }
         if (chosen == null) {
-            // Все варианты рецепта циклические -> предмет помечаем как базовый материал
-            // («добыть») и ОБЯЗАТЕЛЬНО кладём в Totals с полным множителем.
+            // Все варианты рецепта циклические -> предмет помечаем как базовый материал.
             node.cycle = true;
             addBaseNode(node, totals, required);
             return node;
@@ -391,10 +590,23 @@ public class CraftTreeBuilder {
         node.chosen = chosen;
         node.chosenIndex = chosenIdx;
         node.craftType = chosen.type();
-        node.outputStack = chosen.output();
+        node.customIcon = chosen.catalystIcon();
+        // Поля RecipeRef на узле (ТЗ, пункт 3) — для Shift+ЛКМ и отладки.
+        node.category = chosen.ref().category();
+        node.recipe = chosen.ref().recipe();
+        node.recipeId = chosen.ref().id();
+        node.outputs = List.copyOf(chosen.outputs());
 
-        long outAmt = Math.max(1, chosen.output().getCount());
-        long crafts = (required + outAmt - 1) / outAmt; // ceil(required / outAmt)
+        // Выход, соответствующий этому узлу (multi-output: берём именно свой стек
+        // и его количество — например, один из двух выходов Mechanical Crafting).
+        ItemStack matched = matchOutput(chosen.outputs(), node.key);
+        if (matched == null || matched.isEmpty()) {
+            matched = chosen.output();
+        }
+        node.outputStack = matched;
+
+        long outAmt = Math.max(1, matched.getCount());
+        long crafts = (required + outAmt - 1) / outAmt;
         node.crafts = crafts;
         node.leftover = crafts * outAmt - required;
         if (node.leftover > 0) {
@@ -402,8 +614,7 @@ public class CraftTreeBuilder {
         }
 
         // Дочерние узлы: входы выбранного рецепта, сгруппированные по каноническому
-        // предмету (несколько одинаковых слотов = один узел с суммарным количеством,
-        // как в референсе EMI: «Бочка -> доски x6 -> брёвна -> ... пока не базовый ресурс»).
+        // предмету (несколько одинаковых слотов = один узел с суммарным количеством).
         path.add(node.key);
         Map<IngKey, Slot> firstSlot = new LinkedHashMap<>();
         Map<IngKey, Integer> slotCount = new LinkedHashMap<>();
@@ -423,29 +634,48 @@ public class CraftTreeBuilder {
         return node;
     }
 
+    /** Стабильный раздел: ванильные типы (CRAFTING/SMELTING/...) прежде CUSTOM. */
+    private static List<Candidate> prioritize(List<Candidate> alts) {
+        if (alts.size() < 2) {
+            return alts;
+        }
+        List<Candidate> vanillaFirst = new ArrayList<>(alts.size());
+        List<Candidate> custom = null;
+        for (Candidate c : alts) {
+            if (c.type() == CraftType.CUSTOM) {
+                if (custom == null) {
+                    custom = new ArrayList<>();
+                }
+                custom.add(c);
+            } else {
+                vanillaFirst.add(c);
+            }
+        }
+        if (custom != null) {
+            vanillaFirst.addAll(custom);
+        }
+        return vanillaFirst;
+    }
+
+    /** Выход кандидата, совпадающий с ключом узла (для multi-output рецептов). */
+    @Nullable
+    private static ItemStack matchOutput(List<ItemStack> outputs, IngKey key) {
+        for (ItemStack o : outputs) {
+            if (o != null && !o.isEmpty() && IngKey.of(o).equals(key)) {
+                return o;
+            }
+        }
+        return null;
+    }
+
     private static int clamp(int value, int size) {
         return Math.max(0, Math.min(value, size - 1));
     }
 
     /**
-     * Добавление листа в Totals. Если ингредиент узла задан через ТЕГ (node.tagKey != null),
-     * ключом строки берётся TagKey.location() (например c:ores/iron) — строка агрегируется
-     * по тегу ЦЕЛИКОМ и не привязана к конкретному предмету (deepslate iron ore и т.п.).
-     * Иконка-представитель и имя хранятся в Totals.meta.
-     */
-    /**
      * Динамический пересчёт Totals/Surplus по текущим отметкам «Сделано» (node.done).
-     * Вызывается при клике по чекбоксу узла и при восстановлении сохранённых
-     * отметок — дерево НЕ перестраивается:
-     *  - узел с done == true пропускается ЦЕЛИКОМ: сам предмет и всё его поддерево
-     *    (всё, что нужно для создания этого предмета) не попадают ни в «Итого к добыче»
-     *    (base), ни в «Излишки» (surplus);
-     *  - лист (базовый материал, включая циклические узлы) добавляется через
-     *    addBaseNode с node.required — в required уже накоплен множитель по всей
-     *    цепочке (нужно = slotCount * crafts на каждом уровне), поэтому пересчёт
-     *    корректен без перестройки;
-     *  - крафт-узел добавляет свой leftover в surplus и рекурсивно обходит детей.
-     * Totals заполняется ЗАНОВО (totals.clear()) — старые строки (в т.ч. meta) удаляются.
+     * Узел с done == true пропускается ЦЕЛИКОМ: сам предмет и всё его поддерево
+     * не попадают ни в «Итого к добыче», ни в «Излишки».
      */
     public static void recalculateTotals(CraftNode root, Totals totals) {
         totals.clear();
@@ -454,7 +684,6 @@ public class CraftTreeBuilder {
 
     private static void recalcNode(CraftNode node, Totals totals) {
         if (node == null || node.done) {
-            // «Сделано»: поддерево целиком исключается из итогов и излишков.
             return;
         }
         if (node.isLeaf()) {
@@ -481,18 +710,13 @@ public class CraftTreeBuilder {
 
     /**
      * Ведёт ли рецепт своим выходом или входами к предмету, уже посещённому на текущем
-     * пути (предкам текущей ветки)? Обход графа «предмет -> рецепты, дающие этот предмет
-     * -> их входы» от входов кандидата с visited-сетом: если достижим любой член path,
-     * кандидат циклический и должен быть исключён (взят следующий вариант рецепта).
+     * пути? Обход графа от входов кандидата с visited-сетом; при достижении любого
+     * члена path кандидат циклический и исключается (берётся следующий вариант).
      */
     private boolean leadsToPathCycle(Candidate candidate, Set<IngKey> path, IngKey self) {
-        // Прямой выход — только относительно ПРЕДКОВ (output == self это нормальный рецепт).
         if (path.contains(IngKey.of(candidate.output()))) {
             return true;
         }
-        // Для обхода от входов блокируем предков + сам узел: рецепт «слиток <- блок», у которого
-        // блок получается обратно из слитков (вход = self), — это цикл через текущий узел
-        // (слиток -> блок -> слиток): такой кандидат исключаем, берём следующий (плавку руды).
         Set<IngKey> blocked = new HashSet<>(path);
         blocked.add(self);
         Set<IngKey> visited = new HashSet<>();
@@ -518,7 +742,7 @@ public class CraftTreeBuilder {
                 }
             }
             if (visited.size() > 512) {
-                return true; // страховка от гигантских графов модов: считаем циклическим
+                return true; // страховка от гигантских графов модов
             }
         }
         return false;
@@ -529,7 +753,7 @@ public class CraftTreeBuilder {
     /** Печатает дерево и Total Cost в лог (проверка Бочки / Железной руды и т.п.). */
     public static void dumpTree(CraftNode root, Totals totals, ItemStack target) {
         if (!DEBUG) {
-            return; // в релизе дамп не печатаем — мод молчит
+            return;
         }
         LOGGER.info("[TREE] ===== Дерево крафта: {} =====", target.getHoverName().getString());
         dumpNode(root, "");
@@ -557,8 +781,11 @@ public class CraftTreeBuilder {
         } else if (node.isLeaf()) {
             line.append(" [базовый материал]");
         } else {
-            line.append(" (").append(uidLabel(node.craftType)).append(" ")
-                    .append(node.chosen.sourceId()).append(", скрафтить раз: ").append(node.crafts).append(")");
+            ResourceLocation typeUid = node.chosen != null && node.chosen.ref().type() != null
+                    ? node.chosen.ref().type().getUid() : null;
+            line.append(" (").append(typeUid != null ? typeUid : node.craftType)
+                    .append(" ").append(node.chosen.sourceId())
+                    .append(", скрафтить раз: ").append(node.crafts).append(")");
             if (node.alternatives.size() > 1) {
                 line.append(" [вариантов предмета: ").append(node.alternatives.size()).append("]");
             }
