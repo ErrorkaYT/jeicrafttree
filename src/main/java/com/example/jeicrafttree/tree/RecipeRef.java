@@ -8,7 +8,8 @@ import net.minecraft.world.item.crafting.RecipeHolder;
 import org.jetbrains.annotations.Nullable;
 
 /**
- * Единая ссылка на рецепт JEI (ТЗ, пункт 1): категория + сам объект рецепта +
+ * Единая ссылка на рецепт JEI (ТЗ, пункт 1; образец — RecipeRef из JEI Plus Plus
+ * RecipeTreeData.java): категория + сам объект рецепта + стабильный ключ +
  * тип рецепта + id в реестре.
  *
  * Почему Object, а не дженерик T: JEI хранит рецепты типов по-разному —
@@ -25,8 +26,31 @@ import org.jetbrains.annotations.Nullable;
 public record RecipeRef(
         IRecipeCategory<?> category,
         Object recipe,
+        String key,
         RecipeType<?> type,
         @Nullable ResourceLocation id) {
+
+    /**
+     * Фабрика с вычислением стабильного ключа (образец JEI++:
+     * `category.getRecipeType().getUid() + "|" + (registryId или "runtime/" +
+     * identityHashCode(recipe))`). Ключ НЕ схлопывается в null/константу для
+     * кастомных категорий (Create/HBM) без registry-id — там используется
+     * identityHashCode объекта рецепта (ТЗ, пункт 4d).
+     */
+    public static RecipeRef of(IRecipeCategory<?> category, Object recipe,
+                               RecipeType<?> type, @Nullable ResourceLocation id) {
+        String uid;
+        try {
+            ResourceLocation typeUid = type == null ? null : type.getUid();
+            uid = typeUid != null ? typeUid.toString() : "unknown";
+        } catch (Throwable t) {
+            uid = "unknown";
+        }
+        String identity = id != null
+                ? id.toString()
+                : "runtime/" + Integer.toHexString(System.identityHashCode(recipe));
+        return new RecipeRef(category, recipe, uid + "|" + identity, type, id);
+    }
 
     /** True, если рецепт — ванильный RecipeHolder (значит, внутри лежит vanilla Recipe). */
     public boolean isVanillaHolder() {

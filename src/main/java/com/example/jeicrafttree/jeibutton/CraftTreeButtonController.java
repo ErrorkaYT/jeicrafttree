@@ -83,12 +83,15 @@ public final class CraftTreeButtonController implements IIconButtonController {
 
     @Override
     public boolean onPress(@NotNull IJeiUserInput input) {
-        // Цель: первый OUTPUT-стек из слотов layout (см. outputStacksOf); если слотов
-        // не было — fallback на результат рецепта (resultOf). runtime гарантированно
-        // не null: CraftTreeJeiPlugin.runtime заполняется в onRuntimeAvailable до
-        // создания layout'ов (JEI вызывает фабрики только после инициализации).
+        // Цель (ТЗ, пункт 5): outputs уже содержит целевой стек — первый OUTPUT-стек
+        // из слотов layout (outputStacksOf), при их отсутствии fallback-цепочка
+        // resultOf(getRecipe()) -> первый непустой INPUT/катализатор (см. фабрику).
+        // runtime гарантированно не null: CraftTreeJeiPlugin.runtime заполняется
+        // в onRuntimeAvailable до создания layout'ов.
         ItemStack target = outputs.isEmpty() ? resultOf(layout.getRecipe()) : outputs.get(0);
         if (target == null || target.isEmpty()) {
+            // Контроллер создан всегда (ТЗ, пункт 5 — не возвращать null); если цель
+            // определить так и не удалось, просто логируем и ничего не открываем.
             LOGGER.warn("[BTN] no target output for recipe {} — tree button does nothing",
                     layout.getRecipe() == null ? "null" : layout.getRecipe().getClass().getName());
             return true;
@@ -174,6 +177,47 @@ public final class CraftTreeButtonController implements IIconButtonController {
             }
         } catch (Throwable t) {
             LOGGER.warn("[BTN] failed to read OUTPUT slots from layout: {}", t.toString());
+            result.clear();
+        }
+        return result;
+    }
+
+    /**
+     * Fallback-цель для кнопок HBM/Create (ТЗ, пункт 5): первый непустой стек
+     * из слотов роли INPUT, затем CATALYST. Вызывается фабрикой, только если
+     * OUTPUT-слотов нет и результат рецепта недоступен — так кнопка дерева
+     * появляется и для рецептов, у которых выходы не определяются напрямую.
+     */
+    static List<ItemStack> nonInputStacksOf(IRecipeLayoutDrawable<?> layout) {
+        List<ItemStack> result = new ArrayList<>();
+        try {
+            IRecipeSlotsView slotsView = layout.getRecipeSlotsView();
+            if (slotsView == null) {
+                return result;
+            }
+            mezz.jei.api.recipe.RecipeIngredientRole[] roles = {
+                    RecipeIngredientRole.INPUT, RecipeIngredientRole.CATALYST};
+            for (mezz.jei.api.recipe.RecipeIngredientRole role : roles) {
+                for (IRecipeSlotView slot : slotsView.getSlotViews()) {
+                    if (slot == null || slot.getRole() != role) {
+                        continue;
+                    }
+                    for (ItemStack stack : slot.getItemStacks().toList()) {
+                        if (stack != null && !stack.isEmpty()) {
+                            result.add(stack.copy());
+                            return result;
+                        }
+                    }
+                    var displayed = slot.getDisplayedItemStack();
+                    if (displayed != null && displayed.isPresent()
+                            && !displayed.get().isEmpty()) {
+                        result.add(displayed.get().copy());
+                        return result;
+                    }
+                }
+            }
+        } catch (Throwable t) {
+            LOGGER.warn("[BTN] failed to read INPUT/CATALYST slots from layout: {}", t.toString());
             result.clear();
         }
         return result;
