@@ -24,6 +24,7 @@ import org.jetbrains.annotations.NotNull;
 
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -59,6 +60,11 @@ public class CraftTreeScreen extends Screen {
     private final Map<IngKey, Integer> recipeChoice = new HashMap<>();
     /** IngKey -> индекс выбранного варианта ПРЕДМЕТА из тега (ПКМ). */
     private final Map<IngKey, Integer> stackChoice = new HashMap<>();
+    /** Предметы, помеченные «основными» (сырьевыми): Shift+ПКМ по узлу.
+     *  Для них builder не ищет рецепт и не создаёт детей — узел становится листом
+     *  и его количество попадает в Totals/Surplus как есть. Восстанавливаются из
+     *  FavoriteTreeStorage, если дерево в избранном. */
+    private final Set<IngKey> rawMarks = new HashSet<>();
     /** Кэш рендереров ингредиентов, чтобы не дёргать JEI каждый кадр. */
     private final Map<IIngredientType<?>, IIngredientRenderer<?>> rendererCache = new HashMap<>();
 
@@ -116,6 +122,7 @@ public class CraftTreeScreen extends Screen {
     @Override
     protected void init() {
         active = this;
+        loadRawMarks();
         rebuild();
         // Центрируем корень по горизонтали.
         camX = -(root != null ? root.x - (this.width / 2.0 - NODE_W / 2.0) : 0);
@@ -143,8 +150,23 @@ public class CraftTreeScreen extends Screen {
     public void renderBackground(@NotNull GuiGraphics g, int mouseX, int mouseY, float partialTick) {
     }
 
+    /** Восстановить отметки «основной» (сырьё) из избранного (если дерево там). */
+    private void loadRawMarks() {
+        rawMarks.clear();
+        if (!FavoriteTreeStorage.get().isFavorite(treeId)) {
+            return;
+        }
+        for (String id : FavoriteTreeStorage.get().getRawNodes(treeId)) {
+            try {
+                rawMarks.add(new IngKey(ResourceLocation.parse(id)));
+            } catch (Throwable ignore) {
+                // Битый id в favorites.json — пропускаем, клиент не роняем.
+            }
+        }
+    }
+
     private void rebuild() {
-        root = builder.build(target, totals, recipeChoice, stackChoice);
+        root = builder.build(target, totals, recipeChoice, stackChoice, rawMarks);
         relayout();
         // Консольная проверка структуры (Бочка / Железная руда и т.п.).
         CraftTreeBuilder.dumpTree(root, totals, target);
@@ -363,6 +385,32 @@ public class CraftTreeScreen extends Screen {
         CraftTreeBuilder.recalculateTotals(root, totals);
     }
 
+    /**
+     * Shift+ПКМ: переключить отметку «основной» (сырьевой) у узла под курсором.
+     * Метка хранится по ключу ПРЕДМЕТА: все узлы этого предмета в дереве становятся
+     * листьями — рецепт не ищется, дети не создаются, количество идёт в Totals как есть.
+     * Сохраняется в FavoriteTreeStorage, если дерево в избранном. После переключения
+     * дерево пересобирается: Totals/Surplus пересчитываются, панель «Итого к добыче»,
+     * бейдж «Излишки» и TotalCostScreen (тот же экземпляр Totals) обновляются сразу.
+     */
+    private void toggleNodeRaw(CraftNode node) {
+        IngKey key = node.key;
+        boolean now = !rawMarks.contains(key);
+        if (now) {
+            rawMarks.add(key);
+        } else {
+            rawMarks.remove(key);
+        }
+        if (FavoriteTreeStorage.get().isFavorite(treeId)) {
+            FavoriteTreeStorage.get().markRaw(treeId, key.id(), now);
+        }
+        rebuild();
+        if (this.minecraft != null && this.minecraft.player != null) {
+            this.minecraft.player.displayClientMessage(Component.translatable(
+                    now ? "jeicrafttree.raw_on" : "jeicrafttree.raw_off"), true);
+        }
+    }
+
     /** F-бинд и звезда-кнопка: добавить/убрать текущее дерево в избранное. */
     public void toggleFavorite() {
         boolean now = FavoriteTreeStorage.get().toggleFavorite(target);
@@ -402,10 +450,13 @@ public class CraftTreeScreen extends Screen {
         int y = (int) node.y;
         boolean isHover = node == hovered;
 
-        // Рамка узла.
+        // Рамка узла. «Основной» (сырьевой) — зелёная, цикл — красная,
+        // лист — песочная, шаг крафта — серо-синяя.
         int bg = isHover ? 0xF0303844 : 0xF01C222E;
         int border = isHover ? 0xFFE8C87A
-                : (node.cycle ? 0xFFAA4444 : (node.isLeaf() ? 0xFF8C7A5A : 0xFF5A6B8C));
+                : (node.cycle ? 0xFFAA4444
+                : (node.isRaw ? 0xFF57C95A
+                : (node.isLeaf() ? 0xFF8C7A5A : 0xFF5A6B8C)));
         g.fill(x, y, x + NODE_W, y + NODE_H, bg);
         g.fill(x, y, x + NODE_W, y + 1, border);
         g.fill(x, y + NODE_H - 1, x + NODE_W, y + NODE_H, border);
@@ -465,6 +516,9 @@ public class CraftTreeScreen extends Screen {
         if (node.isCycle() && node.isLeaf()) {
             status = Component.translatable("jeicrafttree.cycle").getString();
             statusColor = 0xFFCC6666;
+        } else if (node.isRaw) {
+            status = Component.translatable("jeicrafttree.raw").getString();
+            statusColor = 0xFF7EE87E;
         } else if (node.isLeaf()) {
             status = Component.translatable("jeicrafttree.base").getString();
             statusColor = 0xFFD8A85A;
@@ -505,6 +559,17 @@ public class CraftTreeScreen extends Screen {
         // Выполненные узлы — полупрозрачная завеска (визуальная отметка «Сделано»).
         if (node.done) {
             g.fill(x + 1, y + 1, x + NODE_W - 1, y + NODE_H - 1, 0x40000000);
+        }
+
+        // Отметка «основной» (сырьё): зелёный ромб в левом нижнем углу карточки
+        // (под иконкой типа рецепта — свободное место; не конфликтует с чекбоксом
+        // сверху, индикатором вариантов справа и стрелкой сворачивания).
+        if (node.isRaw) {
+            int mx = x + 8, my = y + NODE_H - 12;
+            g.fill(mx + 2, my, mx + 4, my + 1, 0xFF57C95A);
+            g.fill(mx, my + 1, mx + 6, my + 5, 0xFF57C95A);
+            g.fill(mx + 1, my + 5, mx + 5, my + 6, 0xFF57C95A);
+            g.fill(mx + 2, my + 6, mx + 4, my + 7, 0xFF57C95A);
         }
 
         // Чекбокс «Сделано» (левый верхний угол) — поверх завески:
@@ -897,8 +962,10 @@ public class CraftTreeScreen extends Screen {
         List<String> lines = new ArrayList<>();
         // Строка 1: «<Имя предмета> x<кол-во>» — локализованное имя, не сырой ID.
         lines.add(node.display.getHoverName().getString() + " x" + node.required);
-        // Строка 2: «Рецепт i/total» либо статус базового/циклического материала.
-        if (node.isLeaf()) {
+        // Строка 2: «Рецепт i/total» либо статус основного/базового/циклического материала.
+        if (node.isRaw) {
+            lines.add(Component.translatable("jeicrafttree.raw").getString());
+        } else if (node.isLeaf()) {
             lines.add(node.cycle
                     ? Component.translatable("jeicrafttree.cycle").getString()
                     : Component.translatable("jeicrafttree.base").getString());
@@ -1023,6 +1090,12 @@ public class CraftTreeScreen extends Screen {
                 return true;
             }
             if (button == 1) {
+                if (hasShiftDown()) {
+                    // Shift+ПКМ — отметка «основной» (сырьевой): узел становится
+                    // базовым материалом, рецепт не ищется, дерево пересобирается.
+                    toggleNodeRaw(n);
+                    return true;
+                }
                 // ПКМ — следующий вариант (предмет из тега, затем рецепты) + пересчёт Totals.
                 cycleAlternative(n);
                 return true;

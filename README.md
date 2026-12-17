@@ -116,9 +116,8 @@ src/main/resources/
     ├── lang/ (ru_ru, en_us)
     └── textures/gui/logo.png, logo_icon.png
 docs/
-├── dev-notes-jei-trace.md          # трассировка каждого вызова JEI API по JAR
-├── jei-signatures.md               # подтверждённые сигнатуры JEI API
-└── task.md                         # техническое задание
+├── readme-logo.png                 # логотип мода
+└── screenshots/tree-porkchop.png   # скриншот дерева крафта
 ```
 
 ## Как это работает (кратко)
