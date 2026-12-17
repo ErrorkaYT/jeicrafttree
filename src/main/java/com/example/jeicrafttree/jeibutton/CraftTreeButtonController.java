@@ -101,8 +101,12 @@ public final class CraftTreeButtonController implements IIconButtonController {
         if (runtime == null || mc.player == null || mc.screen == null) {
             return true;
         }
-        // Открываем дерево поверх текущего экрана рецепта.
-        mc.setScreen(new CraftTreeScreen(runtime, target, mc.screen));
+        // Открываем дерево поверх текущего экрана рецепта. Передаём КАТЕГОРИЮ и
+        // ОБЪЕКТ РЕЦЕПТА именно этой страницы JEI (IRecipeLayoutDrawable.getRecipeCategory()
+        // / getRecipe()) — корень дерева покажет ИМЕННО тот рецепт/верстак, под которым
+        // игрок зашёл (а не первый по приоритету).
+        mc.setScreen(new CraftTreeScreen(runtime, target, mc.screen,
+                layout.getRecipeCategory(), layout.getRecipe()));
         return true;
     }
 

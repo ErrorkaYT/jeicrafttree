@@ -1,6 +1,7 @@
 package com.example.jeicrafttree.gui;
 
 import com.example.jeicrafttree.CraftTree;
+import com.example.jeicrafttree.client.ModKeyMappings;
 import com.example.jeicrafttree.config.FavoriteTreeStorage;
 import com.example.jeicrafttree.tree.CraftNode;
 import com.example.jeicrafttree.tree.CraftTreeBuilder;
@@ -21,6 +22,7 @@ import net.minecraft.resources.ResourceLocation;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
 import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.Nullable;
 
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -49,6 +51,8 @@ public class CraftTreeScreen extends Screen {
     private static final int COL_W = NODE_W + H_GAP;
     private static final int ROW_H = NODE_H + V_GAP;
     private static final int LINE_COLOR = 0xFFFFFFFF; // белые 2px-линии, как в референсе EMI
+    /** Нижняя граница зума: большие деревья HBM (100+ колонок) видны целиком только при ~0.02. */
+    private static final float MIN_SCALE = 0.02f;
 
 
     private final IJeiRuntime runtime;
@@ -106,32 +110,165 @@ public class CraftTreeScreen extends Screen {
     private int loHeaderX = -1, loHeaderY = -1, loHeaderW, loHeaderH;
     private int loWinX = -1, loWinY = -1, loWinW, loWinH;
 
+    /** Рецепт, с которого открыто дерево (кнопка в JEI): категория + объект рецепта.
+     *  Если заданы — КОРЕНЬ показывает именно этот рецепт (а не первый по приоритету):
+     *  «под каким вариантом/верстаком зашёл — тот и выбран». null — вариант по умолчанию. */
+    @Nullable
+    private final mezz.jei.api.recipe.category.IRecipeCategory<?> seedCategory;
+    @Nullable
+    private final Object seedRecipe;
+    /** Камера выставлена один раз (при первом init): возврат из списка вариантов / из JEI
+     *  пересоздаёт экран (setScreen → init), и без флага масштаб/сдвиг сбрасывались бы. */
+    private boolean cameraInitialized;
+    /** Seed корневого рецепта применён ОДИН раз: init() вызывается повторно при возврате
+     *  из списка вариантов / из JEI, и без флага seed перезаписывал бы выбор игрока. */
+    private boolean seedApplied;
+
     public CraftTreeScreen(IJeiRuntime runtime, ItemStack target, Screen parent) {
+        this(runtime, target, parent, null, null);
+    }
+
+    public CraftTreeScreen(IJeiRuntime runtime, ItemStack target, Screen parent,
+                           @Nullable mezz.jei.api.recipe.category.IRecipeCategory<?> seedCategory,
+                           @Nullable Object seedRecipe) {
         super(Component.translatable("jeicrafttree.title", target.getHoverName()));
         this.runtime = runtime;
         this.target = target;
         this.parent = parent;
         this.builder = new CraftTreeBuilder(runtime);
         this.treeId = FavoriteTreeStorage.treeId(target);
+        this.seedCategory = seedCategory;
+        this.seedRecipe = seedRecipe;
     }
 
     public static void open(Minecraft mc, IJeiRuntime runtime, ItemStack stack, Screen parent) {
         mc.setScreen(new CraftTreeScreen(runtime, stack, parent));
     }
 
+    /**
+     * Если дерево открыто с конкретной страницы рецепта JEI — ставим корню ИМЕННО
+     * этот рецепт (индекс в recipeAlternatives). Иначе корень берёт вариант по
+     * приоритету (плавка → крафт → машины, ваниль прежде модовых).
+     */
+    private void seedRootRecipe() {
+        if (seedApplied || seedRecipe == null || seedCategory == null) {
+            return;
+        }
+        seedApplied = true;
+        Integer idx = builder.indexOfCandidate(IngKey.of(target), seedCategory, seedRecipe);
+        if (idx != null && idx >= 0) {
+            recipeChoice.put(IngKey.of(target), idx);
+        }
+    }
+
     @Override
     protected void init() {
         active = this;
         loadRawMarks();
+        seedRootRecipe();
         rebuild();
-        // Центрируем корень по горизонтали.
-        camX = -(root != null ? root.x - (this.width / 2.0 - NODE_W / 2.0) : 0);
+        // Шапка: заголовок + ПЕРЕНОСИМАЯ подсказка (раньше она обрезалась «…» —
+        // на узком окне терялся хвост, начиная с Shift+ЛКМ). clipTop — нижняя
+        // граница шапки (под неё сдвигается и корень).
+        int oldClipTop = clipTop;
+        layoutHeader();
+        if (cameraInitialized && clipTop != oldClipTop) {
+            // окно изменило размер → число строк подсказки изменилось: сдвигаем вид,
+            // чтобы корень остался там же относительно шапки
+            camY += (clipTop - oldClipTop) / (double) scale;
+        }
+        if (!cameraInitialized) {
+            cameraInitialized = true;
+            initCamera();
+        }
         // Кнопка «Назад» — левый верхний угол с отступом 8px: НЕ перекрывает заголовок.
         backButton = addRenderableWidget(Button.builder(Component.translatable("gui.back"),
                         b -> this.onClose())
                 .bounds(8, 8, 60, 20).build());
         starX = this.width - STAR_SIZE - 10;
         starY = 8;
+    }
+
+    /**
+     * Начальная камера (один раз, см. cameraInitialized): масштаб 1:1 — КОРЕНЬ
+     * (результат) крупно по центру под шапкой. Раньше было «вписать всё дерево»
+     * (у HBM до 0.02 — узлы 4 px, читать невозможно). Отдалить — колесо мыши
+     * (MIN_SCALE..2.5), вернуть этот вид — бинд RESET_CAMERA (C).
+     */
+    private void initCamera() {
+        scale = 1f;
+        // Горизонтальная привязка. Экранная координата = (x − camX) * scale.
+        // Центрируем КОРЕНЬ. Раньше здесь стоял МИНУС (−(root.x − center)):
+        // корень уезжал в 2*root.x − center, и у больших деревьев HBM (root.x ≈
+        // 6300–11000 px) вся отрисовка оказывалась за правым краем — итоги есть,
+        // узлов не видно.
+        if (root != null) {
+            double centerWorldX = root.x + NODE_W / 2.0;
+            camX = centerWorldX - this.width / (2.0 * scale);
+        } else {
+            camX = 0;
+        }
+        // camY: root.y = 0, но сверху шапка (clipTop), поэтому поднимаем вид так,
+        // чтобы строка корня шла с y = clipTop + 12 и не срезалась scissor-ом.
+        camY = root != null ? root.y - (this.clipTop + 12.0) / scale : 0;
+    }
+
+    /** X начала текста шапки: кнопка «Назад» (8..68) + 12. */
+    private static final int HEADER_TEXT_X = 80;
+    /** Масштаб шрифта подсказки и высота её строки (в масштабированных px). */
+    private static final float HINT_SCALE = 0.8f;
+    private static final int HINT_LINE = 9;
+    /** Строки подсказки в шапке (перенос по ширине окна; считается в init). */
+    private List<String> hintLines = List.of();
+    /** Нижняя граница шапки (px): ниже неё начинается рабочая область дерева (scissor). */
+    private int clipTop = 44;
+
+    /**
+     * Разбивает подсказку шапки на строки по ширине окна (жадный перенос по словам)
+     * и считает высоту шапки (clipTop). Раньше подсказка была одной строкой и
+     * обрезалась «…»: на ширине 480 px не влезал уже «Shift+ЛКМ», а всё что дальше —
+     * вообще не было видно.
+     */
+    private void layoutHeader() {
+        int maxW = (int) ((this.width - HEADER_TEXT_X - 8) / HINT_SCALE);
+        hintLines = List.copyOf(wrapText(font,
+                Component.translatable("jeicrafttree.hint").getString(), maxW));
+        // Шапка: заголовок (y=12..21), подсказка с y=26 шагом HINT_LINE*HINT_SCALE.
+        int bottom = (int) Math.ceil(26 + hintLines.size() * HINT_LINE * HINT_SCALE + 4);
+        clipTop = Math.max(44, bottom);
+    }
+
+    /** Бинд «вернуть камеру»: тот же вид, что при входе в дерево. */
+    public void resetCamera() {
+        initCamera();
+    }
+
+    /**
+     * Клавиши экрана. ВАЖНО: KeyMapping.consumeClick() ВНУТРИ ЭКРАНА НЕ РАБОТАЕТ —
+     * ванильный KeyboardHandler.keyPress вызывает KeyMapping.click(...) только при
+     * screen == null (flag4 = minecraft.screen == null), поэтому в InputEvent.Key
+     * clickCount всегда 0 и F/X/R/V молчали. Сравниваем бинды напрямую через
+     * KeyMapping.matches(keyCode, scanCode) (учитывает переназначение в «Управлении»).
+     */
+    @Override
+    public boolean keyPressed(int keyCode, int scanCode, int modifiers) {
+        if (ModKeyMappings.TOGGLE_FAVORITE.matches(keyCode, scanCode)) {
+            toggleFavorite();
+            return true;
+        }
+        if (ModKeyMappings.TOGGLE_NODE_DONE.matches(keyCode, scanCode)) {
+            toggleNodeDoneUnderMouse();
+            return true;
+        }
+        if (ModKeyMappings.OPEN_ALTERNATIVES.matches(keyCode, scanCode)) {
+            openAlternativesUnderMouse();
+            return true;
+        }
+        if (ModKeyMappings.RESET_CAMERA.matches(keyCode, scanCode)) {
+            resetCamera();
+            return true;
+        }
+        return super.keyPressed(keyCode, scanCode, modifiers);
     }
 
     @Override
@@ -241,7 +378,7 @@ public class CraftTreeScreen extends Screen {
         // что реально попадает в их прямоугольники; узлы правее/выше панелей
         // остаются полностью видимыми и кликабельными.
         TotalsLayout layout = totalsLayout();
-        int clipTop = 44; // ниже заголовка/подсказок
+        int clipTop = this.clipTop; // ниже заголовка/подсказок (см. layoutHeader)
         int clipBottom = this.height - 8;
 
         // ВАЖНО: дерево рисуется на z=0! В 1.21.1 GuiGraphics.renderItem всегда
@@ -367,11 +504,96 @@ public class CraftTreeScreen extends Screen {
         }
     }
 
-    /** R-бинд: переключить вариант тега/альтернативы у узла под курсором. */
-    public void cycleAlternativeUnderMouse() {
+    /** V-бинд: открыть СПИСОК всех вариантов у узла под курсором (вместо многократного ПКМ). */
+    public void openAlternativesUnderMouse() {
         if (hovered != null) {
-            cycleAlternative(hovered);
+            openAlternatives(hovered);
         }
+    }
+
+    private void openAlternatives(CraftNode node) {
+        if (node == null || this.minecraft == null) {
+            return;
+        }
+        List<AlternativePickerScreen.Entry> entries = new ArrayList<>();
+        // 1) Варианты ПРЕДМЕТА (тег развёрнут в список стеков).
+        if (node.alternatives.size() > 1) {
+            entries.add(AlternativePickerScreen.Entry.header(
+                    Component.translatable("jeicrafttree.alternatives.items")));
+            int cur = stackChoice.getOrDefault(node.groupKey, 0);
+            for (int i = 0; i < node.alternatives.size(); i++) {
+                ItemStack s = node.alternatives.get(i);
+                if (s == null || s.isEmpty()) {
+                    continue;
+                }
+                final int idx = i;
+                entries.add(new AlternativePickerScreen.Entry(s.copy(),
+                        s.getHoverName().getString(), "", i == cur,
+                        () -> {
+                            stackChoice.put(node.groupKey, idx);
+                            rebuild();
+                        }));
+            }
+        }
+        // 2) Варианты РЕЦЕПТА: категория (верстак/машина) + входы; при наведении —
+        // превью самого рецепта из JEI (IRecipeLayoutDrawable), а если его не
+        // получить — иконки входов с количеством.
+        if (node.recipeAlternatives.size() > 1) {
+            entries.add(AlternativePickerScreen.Entry.header(
+                    Component.translatable("jeicrafttree.alternatives.recipes")));
+            int cur = recipeChoice.getOrDefault(node.key,
+                    node.chosenIndex >= 0 ? node.chosenIndex : 0);
+            for (int i = 0; i < node.recipeAlternatives.size(); i++) {
+                CraftTreeBuilder.Candidate c = node.recipeAlternatives.get(i);
+                ItemStack icon = c.catalystIcon() != null && !c.catalystIcon().isEmpty()
+                        ? c.catalystIcon().copy() : c.output().copy();
+                List<ItemStack> ins = new ArrayList<>();
+                for (CraftTreeBuilder.Slot s : c.inputs()) {
+                    if (s != null && s.canonical() != null && !s.canonical().isEmpty()) {
+                        ins.add(s.canonical().copy());
+                    }
+                }
+                final int idx = i;
+                entries.add(new AlternativePickerScreen.Entry(icon,
+                        c.title().getString(), inputsSummary(c), i == cur,
+                        () -> {
+                            recipeChoice.put(node.key, idx);
+                            rebuild();
+                        },
+                        c.ref().category(), c.ref().recipe(), ins, c.output().copy()));
+            }
+        }
+        if (entries.isEmpty()) {
+            if (this.minecraft.player != null) {
+                this.minecraft.player.displayClientMessage(
+                        Component.translatable("jeicrafttree.alternatives.none"), true);
+            }
+            return;
+        }
+        this.minecraft.setScreen(new AlternativePickerScreen(this, node.display,
+                entries));
+    }
+
+    /** Краткая строка входов рецепта для списка альтернатив: «3× Сталь, 1× Уголь». */
+    private static String inputsSummary(CraftTreeBuilder.Candidate c) {
+        StringBuilder sb = new StringBuilder();
+        int shown = 0;
+        for (CraftTreeBuilder.Slot s : c.inputs()) {
+            if (s == null || s.canonical() == null || s.canonical().isEmpty()) {
+                continue;
+            }
+            if (shown >= 4) {
+                sb.append("…");
+                break;
+            }
+            if (shown > 0) {
+                sb.append(", ");
+            }
+            sb.append(s.canonical().getCount()).append("× ")
+                    .append(s.canonical().getHoverName().getString());
+            shown++;
+        }
+        return sb.toString();
     }
 
     private void toggleNodeDone(CraftNode node) {
@@ -625,15 +847,14 @@ public class CraftTreeScreen extends Screen {
         int titleY = 12;
         g.drawString(font, trimToWidth(font, title.getString(),
                 this.width - titleX - STAR_SIZE - 24), titleX, titleY, 0xFFFFFFFF, false);
-        // Инструкция — НИЖЕ заголовка (titleY + 14): не наезжает на кнопку и заголовок;
-        // шрифт 0.8x + обрезка по ширине — не уезжает за правый край.
-        float hintScale = 0.8f;
-        String hint = Component.translatable("jeicrafttree.hint").getString();
-        int hintMaxW = (int) ((this.width - titleX - 8) / hintScale);
+        // Инструкция — НИЖЕ заголовка (titleY + 14), ПЕРЕНОСИТСЯ по ширине окна
+        // (hintLines из layoutHeader): ничего не теряется на узких окнах.
         g.pose().pushPose();
         g.pose().translate(titleX, titleY + 14, 0f);
-        g.pose().scale(hintScale, hintScale, 1f);
-        g.drawString(font, trimToWidth(font, hint, hintMaxW), 0, 0, 0xFF99AABB, false);
+        g.pose().scale(HINT_SCALE, HINT_SCALE, 1f);
+        for (int i = 0; i < hintLines.size(); i++) {
+            g.drawString(font, hintLines.get(i), 0, i * HINT_LINE, 0xFF99AABB, false);
+        }
         g.pose().popPose();
 
         // Звезда «В избранное / Убрать из избранного» (верхний правый угол):
@@ -982,6 +1203,13 @@ public class CraftTreeScreen extends Screen {
         final float ts = 0.8f;          // масштаб тултипа (мелкий шрифт)
         final int pad = 4;              // внутренний отступ
         final int maxLogicalW = 275;    // ~220 экранных px при 0.8x
+        // Длинные строки (подсказка управления) ПЕРЕНОСИМ по ширине тултипа, а не
+        // обрезаем «…» — иначе хвост подсказки (Shift+ЛКМ / Shift+ПКМ) не виден.
+        List<String> wrapped = new ArrayList<>();
+        for (String s : lines) {
+            wrapped.addAll(wrapText(font, s, maxLogicalW - pad * 2));
+        }
+        lines = wrapped;
         int w = pad * 2;
         for (String s : lines) {
             w = Math.max(w, font.width(s) + pad * 2);
@@ -1008,6 +1236,30 @@ public class CraftTreeScreen extends Screen {
             yy += 11;
         }
         g.pose().popPose();
+    }
+
+    /** Жадный перенос текста по словам под ширину maxW (в пикселях шрифта font). */
+    private static List<String> wrapText(net.minecraft.client.gui.Font font, String text, int maxW) {
+        List<String> lines = new ArrayList<>();
+        StringBuilder cur = new StringBuilder();
+        for (String word : text.split(" ")) {
+            if (word.isEmpty()) {
+                continue;
+            }
+            String cand = cur.length() == 0 ? word : cur + " " + word;
+            if (cur.length() == 0 || font.width(cand) <= maxW) {
+                cur.setLength(0);
+                cur.append(cand);
+            } else {
+                lines.add(cur.toString());
+                cur.setLength(0);
+                cur.append(word);
+            }
+        }
+        if (cur.length() > 0) {
+            lines.add(cur.toString());
+        }
+        return lines;
     }
 
     private static String shortId(ResourceLocation id) {
@@ -1220,7 +1472,7 @@ public class CraftTreeScreen extends Screen {
             return true;
         }
         float factor = scrollY > 0 ? 1.1f : 1 / 1.1f;
-        float newScale = Math.max(0.35f, Math.min(2.5f, scale * factor));
+        float newScale = Math.max(MIN_SCALE, Math.min(2.5f, scale * factor));
         double wx = (mouseX / scale) + camX;
         double wy = (mouseY / scale) + camY;
         camX = wx - mouseX / newScale;

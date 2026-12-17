@@ -79,7 +79,8 @@ public final class ClientEvents {
             event.register(ModKeyMappings.OPEN_FAVORITES);
             event.register(ModKeyMappings.TOGGLE_FAVORITE);
             event.register(ModKeyMappings.TOGGLE_NODE_DONE);
-            event.register(ModKeyMappings.CYCLE_ALTERNATIVE);
+            event.register(ModKeyMappings.OPEN_ALTERNATIVES);
+            event.register(ModKeyMappings.RESET_CAMERA);
         }
     }
 
@@ -141,18 +142,11 @@ public final class ClientEvents {
         if (ModKeyMappings.OPEN_FAVORITES.consumeClick()) {
             openFavorites();
         }
-        CraftTreeScreen active = CraftTreeScreen.active;
-        if (active != null && Minecraft.getInstance().screen == active) {
-            if (ModKeyMappings.TOGGLE_FAVORITE.consumeClick()) {
-                active.toggleFavorite();
-            }
-            if (ModKeyMappings.TOGGLE_NODE_DONE.consumeClick()) {
-                active.toggleNodeDoneUnderMouse();
-            }
-            if (ModKeyMappings.CYCLE_ALTERNATIVE.consumeClick()) {
-                active.cycleAlternativeUnderMouse();
-            }
-        }
+        // Бинды ВНУТРИ экрана дерева (F — избранное, X — «Сделано», R — вариант,
+        // V — список вариантов, C — камера к корню) обрабатываются в
+        // CraftTreeScreen.keyPressed: KeyMapping.consumeClick() работает только при
+        // screen == null (ванильный KeyboardHandler.keyPress вызывает KeyMapping.click
+        // лишь когда экрана нет), поэтому здесь consumeClick для них всегда false.
     }
 
     /** K — открыть FavoriteTreesScreen поверх текущего экрана. */
