@@ -35,6 +35,8 @@ public class TotalCostScreen extends Screen {
 
     private final Screen parent;
     private final Totals totals;
+    /** Снимок «что уже есть» (инвентарь / контейнер / ME-сеть) — для остатка «→K» в списке. */
+    private final com.example.jeicrafttree.tree.AvailableItems available;
     private Button backButton;
     private int scrollY;
     /** Высота контента (обе секции) в пикселях — для clamp скролла. */
@@ -42,9 +44,16 @@ public class TotalCostScreen extends Screen {
     private static final int SECTION_GAP = 10; // зазор между секциями
 
     public TotalCostScreen(Screen parent, Totals totals) {
+        this(parent, totals, com.example.jeicrafttree.tree.AvailableItems.empty());
+    }
+
+    public TotalCostScreen(Screen parent, Totals totals,
+                           com.example.jeicrafttree.tree.AvailableItems available) {
         super(Component.translatable("jeicrafttree.resources_title"));
         this.parent = parent;
         this.totals = totals;
+        this.available = available == null
+                ? com.example.jeicrafttree.tree.AvailableItems.empty() : available;
     }
 
     @Override
@@ -104,7 +113,7 @@ public class TotalCostScreen extends Screen {
             g.drawString(font, Component.translatable("jeicrafttree.no_resources").getString(),
                     12, y0 + headerH + 4, 0xFF99AABB, false);
         } else {
-            drawEntryGrid(g, entries, totals, cols, cellW, 12, y0 + headerH, contentTop, contentBottom);
+            drawEntryGrid(g, entries, totals, cols, cellW, 12, y0 + headerH, contentTop, contentBottom, true);
         }
 
         // --- Секция 2: излишки ---
@@ -115,7 +124,7 @@ public class TotalCostScreen extends Screen {
         } else {
             g.drawString(font, trimToWidth(font, Component.translatable("jeicrafttree.surplus_section")
                     .getString(), 400), 12, y1 + 2, 0xFFFFFFFF, false);
-            drawEntryGrid(g, surplus, totals, cols, cellW, 12, y1 + headerH, contentTop, contentBottom);
+            drawEntryGrid(g, surplus, totals, cols, cellW, 12, y1 + headerH, contentTop, contentBottom, false);
         }
         g.disableScissor();
 
@@ -126,7 +135,7 @@ public class TotalCostScreen extends Screen {
     /** Сетка «иконка + xN + имя» в несколько колонок; клип по видимой области. */
     private void drawEntryGrid(GuiGraphics g, List<Map.Entry<ResourceLocation, Long>> entries,
                                Totals totals, int cols, int cellW, int x0,
-                               int listTop, int clipTop, int clipBottom) {
+                               int listTop, int clipTop, int clipBottom, boolean showRemaining) {
         for (int idx = 0; idx < entries.size(); idx++) {
             int r = idx / cols;
             int y = listTop + r * ROW_H;
@@ -141,13 +150,27 @@ public class TotalCostScreen extends Screen {
                 g.renderItem(st, x, y + (ROW_H - 16) / 2);
             }
             String amt = "x" + e.getValue();
+            int textY = y + (ROW_H - 9) / 2;
             // Количество — жёлтым/оранжевым акцентом; имя — светлым (локализованное, не ID).
-            g.drawString(font, amt, x + 20, y + (ROW_H - 9) / 2, 0xFFFFE08A, false);
+            g.drawString(font, amt, x + 20, textY, 0xFFFFE08A, false);
+            int tx = x + 20 + font.width(amt);
+            // Счётчик «осталось добыть» (только для необходимых ресурсов):
+            // «→K» — ещё нужно K шт, «✔» — уже хватает.
+            if (showRemaining) {
+                long have = available.have(e.getKey());
+                if (have > 0) {
+                    long left = Math.max(0, e.getValue() - have);
+                    String tail = left > 0 ? "\u2192" + left : "\u2714";
+                    g.drawString(font, tail, tx, textY, left > 0 ? 0xFF88CCFF : 0xFF66FF88, false);
+                    tx += font.width(tail);
+                }
+            }
+            tx += 6;
             String name = meta != null && meta.name() != null
                     ? meta.name().getString()
                     : (st != null ? st.getHoverName().getString() : e.getKey().toString());
-            g.drawString(font, trimToWidth(font, name, cellW - 20 - font.width(amt) - 10),
-                    x + 20 + font.width(amt) + 6, y + (ROW_H - 9) / 2, 0xFFDDDDDD, false);
+            g.drawString(font, trimToWidth(font, name, x + cellW - tx - 10),
+                    tx, textY, 0xFFDDDDDD, false);
         }
     }
 
