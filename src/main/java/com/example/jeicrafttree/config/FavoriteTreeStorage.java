@@ -73,6 +73,12 @@ public final class FavoriteTreeStorage {
      *  Сохраняются только для деревьев в избранном; при открытии избранного дерева
      *  отметки восстанавливаются (CraftTreeScreen.loadRawMarks). */
     private final Map<String, Set<String>> rawNodes = new LinkedHashMap<>();
+    /** treeId -> (registry id предмета -> индекс выбранного варианта РЕЦЕПТА в
+     *  recipeAlternatives узла). Выбор игрока (ПКМ / список V) сохраняется для
+     *  избранных деревьев и восстанавливается при повторном открытии. */
+    private final Map<String, Map<String, Integer>> recipeChoices = new LinkedHashMap<>();
+    /** treeId -> (registry id предмета -> индекс выбранного варианта ПРЕДМЕТА из тега). */
+    private final Map<String, Map<String, Integer>> stackChoices = new LinkedHashMap<>();
 
     private FavoriteTreeStorage() {}
 
@@ -94,6 +100,8 @@ public final class FavoriteTreeStorage {
         favorites.clear();
         completed.clear();
         rawNodes.clear();
+        recipeChoices.clear();
+        stackChoices.clear();
         try {
             Path p = path();
             if (!Files.exists(p)) {
@@ -134,6 +142,8 @@ public final class FavoriteTreeStorage {
                     }
                 }
             }
+            readChoices(root, "recipeChoice", recipeChoices);
+            readChoices(root, "stackChoice", stackChoices);
         } catch (Throwable t) {
             // Повреждённый файл не роняет клиент — стартуем с пустого хранилища.
             org.apache.logging.log4j.LogManager.getLogger("jeicrafttree")
@@ -141,6 +151,34 @@ public final class FavoriteTreeStorage {
             favorites.clear();
             completed.clear();
             rawNodes.clear();
+            recipeChoices.clear();
+            stackChoices.clear();
+        }
+    }
+
+    /** Чтение секции выборов: { treeId: { itemId: index } }. */
+    private static void readChoices(JsonObject root, String key,
+                                    Map<String, Map<String, Integer>> out) {
+        if (!root.has(key) || !root.get(key).isJsonObject()) {
+            return;
+        }
+        for (Map.Entry<String, JsonElement> en : root.getAsJsonObject(key).entrySet()) {
+            if (!en.getValue().isJsonObject()) {
+                continue;
+            }
+            Map<String, Integer> m = new LinkedHashMap<>();
+            for (Map.Entry<String, JsonElement> c : en.getValue().getAsJsonObject().entrySet()) {
+                try {
+                    if (c.getValue().isJsonPrimitive()) {
+                        m.put(c.getKey(), c.getValue().getAsInt());
+                    }
+                } catch (Throwable ignore) {
+                    // битая запись — пропускаем
+                }
+            }
+            if (!m.isEmpty()) {
+                out.put(en.getKey(), m);
+            }
         }
     }
 
@@ -178,11 +216,25 @@ public final class FavoriteTreeStorage {
                 raw.add(en.getKey(), arr);
             }
             root.add("rawNodes", raw);
+            root.add("recipeChoice", choicesJson(recipeChoices));
+            root.add("stackChoice", choicesJson(stackChoices));
             Files.writeString(p, GSON.toJson(root), StandardCharsets.UTF_8);
         } catch (Throwable t) {
             org.apache.logging.log4j.LogManager.getLogger("jeicrafttree")
                     .error("[FAV] save failed", t);
         }
+    }
+
+    private static JsonObject choicesJson(Map<String, Map<String, Integer>> src) {
+        JsonObject out = new JsonObject();
+        for (Map.Entry<String, Map<String, Integer>> en : src.entrySet()) {
+            JsonObject m = new JsonObject();
+            for (Map.Entry<String, Integer> c : en.getValue().entrySet()) {
+                m.addProperty(c.getKey(), c.getValue());
+            }
+            out.add(en.getKey(), m);
+        }
+        return out;
     }
 
     /** Стабильный id дерева: строковый хэш корня (item id + количество). */
@@ -244,7 +296,9 @@ public final class FavoriteTreeStorage {
         boolean removed = favorites.removeIf(e -> e.id.equals(id));
         completed.remove(id);
         rawNodes.remove(id);
-        if (removed) {
+        boolean hadChoices = recipeChoices.remove(id) != null;
+        hadChoices |= stackChoices.remove(id) != null;
+        if (removed || hadChoices) {
             save();
         }
         return removed;
@@ -296,6 +350,38 @@ public final class FavoriteTreeStorage {
                 rawNodes.remove(treeId);
             }
         }
+        save();
+    }
+
+    /** Выбранные варианты РЕЦЕПТОВ дерева: registry id предмета -> индекс в recipeAlternatives. */
+    public Map<String, Integer> getRecipeChoices(String treeId) {
+        return Map.copyOf(recipeChoices.getOrDefault(treeId, Map.of()));
+    }
+
+    /** Выбранные варианты ПРЕДМЕТОВ из тега: registry id -> индекс в alternatives. */
+    public Map<String, Integer> getStackChoices(String treeId) {
+        return Map.copyOf(stackChoices.getOrDefault(treeId, Map.of()));
+    }
+
+    /** Сохранить выбор рецепта для предмета дерева (ПКМ / список V); persist сразу. */
+    public void setRecipeChoice(String treeId, ResourceLocation itemId, int index) {
+        Map<String, Integer> m = recipeChoices.computeIfAbsent(treeId, k -> new LinkedHashMap<>());
+        String key = itemId.toString();
+        if (m.getOrDefault(key, -1) == index) {
+            return;
+        }
+        m.put(key, index);
+        save();
+    }
+
+    /** Сохранить выбор варианта предмета из тега; persist сразу. */
+    public void setStackChoice(String treeId, ResourceLocation itemId, int index) {
+        Map<String, Integer> m = stackChoices.computeIfAbsent(treeId, k -> new LinkedHashMap<>());
+        String key = itemId.toString();
+        if (m.getOrDefault(key, -1) == index) {
+            return;
+        }
+        m.put(key, index);
         save();
     }
 }

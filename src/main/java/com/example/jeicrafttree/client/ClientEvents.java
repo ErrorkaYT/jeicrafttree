@@ -85,21 +85,27 @@ public final class ClientEvents {
     }
 
     /**
-     * Кнопка входа в избранные ветки крафта на экране JEI (нижний левый угол,
-     * рядом с нижними кнопками JEI). Точное имя класса подтверждено по приложенному
-     * JAR JEI 19.64.0.455: mezz.jei.gui.recipes.RecipesGui (extends Screen) —
-     * основной экран рецептов. Виджет добавляется через ScreenEvent.Init.Post
-     * (NeoForge-клиентское событие, игровая шина — слушатель уже зарегистрирован).
+     * Кнопка входа в избранные ветки крафта — ВСЕГДА на одном и том же месте
+     * (нижний левый угол экрана, x = 8 + 44, y = height - 26):
+     *  - на экране рецептов JEI (mezz.jei.gui.recipes.RecipesGui);
+     *  - на ЛЮБОМ контейнерном экране — инвентарь игрока, сундук, печь и т.п.
+     *    (AbstractContainerScreen).
+     * Виджет добавляется через ScreenEvent.Init.Post (NeoForge-клиентское событие,
+     * игровая шина — слушатель уже зарегистрирован).
      */
     @SubscribeEvent
     public void onScreenInitPost(ScreenEvent.Init.Post event) {
         net.minecraft.client.gui.screens.Screen screen = event.getScreen();
-        if (!(screen instanceof mezz.jei.gui.recipes.RecipesGui)) {
+        boolean jeiRecipes = screen instanceof mezz.jei.gui.recipes.RecipesGui;
+        boolean container = screen
+                instanceof net.minecraft.client.gui.screens.inventory.AbstractContainerScreen<?>;
+        if (!jeiRecipes && !container) {
             return;
         }
         // Смещение ВПРАВО на 44px (2 размера кнопки 20x20 + отступ) от 8:
         // нижние левые кнопки JEI (закладки/рецепты) остаются свободными,
         // кнопка всё внутри окна JEI (x = 52 + 18 = 70 < ширины окна).
+        // В инвентаре/сундуке — та же самая точка экрана (кнопка левее/ниже окна).
         event.addListener(new FavoritesStarButton(8 + 44, screen.height - 26));
     }
 

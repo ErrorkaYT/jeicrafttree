@@ -165,6 +165,9 @@ public class CraftTreeScreen extends Screen {
     protected void init() {
         active = this;
         loadRawMarks();
+        // Снимок «что уже есть»: инвентарь игрока + открытый контейнер (если дерево
+        // открыто из его меню, в т.ч. через экран рецептов JEI) + ME-сеть AE2.
+        available = com.example.jeicrafttree.tree.AvailableItems.snapshot(this.minecraft, this.parent);
         seedRootRecipe();
         rebuild();
         // Шапка: заголовок + ПЕРЕНОСИМАЯ подсказка (раньше она обрезалась «…» —
@@ -287,9 +290,16 @@ public class CraftTreeScreen extends Screen {
     public void renderBackground(@NotNull GuiGraphics g, int mouseX, int mouseY, float partialTick) {
     }
 
-    /** Восстановить отметки «основной» (сырьё) из избранного (если дерево там). */
+    /**
+     * Восстановить сохранённое состояние избранного дерева: отметки «основной»
+     * (сырьё) и ВЫБРАННЫЕ ВАРИАНТЫ (рецепты — ПКМ/V, варианты предмета из тега).
+     * Вызывается в init() ДО seedRootRecipe(): выбор с конкретной страницы JEI
+     * (seed) перекрывает только корень, остальные сохранённые выборы остаются.
+     */
     private void loadRawMarks() {
         rawMarks.clear();
+        recipeChoice.clear();
+        stackChoice.clear();
         if (!FavoriteTreeStorage.get().isFavorite(treeId)) {
             return;
         }
@@ -299,6 +309,54 @@ public class CraftTreeScreen extends Screen {
             } catch (Throwable ignore) {
                 // Битый id в favorites.json — пропускаем, клиент не роняем.
             }
+        }
+        for (Map.Entry<String, Integer> e : FavoriteTreeStorage.get().getRecipeChoices(treeId).entrySet()) {
+            try {
+                recipeChoice.put(new IngKey(ResourceLocation.parse(e.getKey())), e.getValue());
+            } catch (Throwable ignore) {
+                // Битый id — пропускаем
+            }
+        }
+        for (Map.Entry<String, Integer> e : FavoriteTreeStorage.get().getStackChoices(treeId).entrySet()) {
+            try {
+                stackChoice.put(new IngKey(ResourceLocation.parse(e.getKey())), e.getValue());
+            } catch (Throwable ignore) {
+                // Битый id — пропускаем
+            }
+        }
+    }
+
+    /**
+     * Сохранить выбор варианта у узла в избранное (только если дерево в избранном).
+     * Пишутся оба выбора для ключа: рецепт (по node.key) и вариант предмета
+     * (по node.groupKey — именно им ключуется stackChoice в expand/cycleAlternative).
+     */
+    private void persistChoice(CraftNode node) {
+        if (node == null || !FavoriteTreeStorage.get().isFavorite(treeId)) {
+            return;
+        }
+        Integer r = recipeChoice.get(node.key);
+        if (r != null) {
+            FavoriteTreeStorage.get().setRecipeChoice(treeId, node.key.id(), r);
+        }
+        Integer s = stackChoice.get(node.groupKey);
+        if (s != null) {
+            FavoriteTreeStorage.get().setStackChoice(treeId, node.groupKey.id(), s);
+        }
+    }
+
+    /** Сохранить в избранное ВСЁ текущее состояние дерева (при добавлении в избранное):
+     *  отметки «основной» и выбранные варианты (рецепты + варианты предметов). */
+    private void persistAllState() {
+        FavoriteTreeStorage st = FavoriteTreeStorage.get();
+        for (IngKey k : rawMarks) {
+            st.markRaw(treeId, k.id(), true);
+        }
+        for (Map.Entry<IngKey, Integer> e : recipeChoice.entrySet()) {
+            st.setRecipeChoice(treeId, e.getKey().id(), e.getValue());
+        }
+        for (Map.Entry<IngKey, Integer> e : stackChoice.entrySet()) {
+            st.setStackChoice(treeId, e.getKey().id(), e.getValue());
         }
     }
 
@@ -531,6 +589,7 @@ public class CraftTreeScreen extends Screen {
                         s.getHoverName().getString(), "", i == cur,
                         () -> {
                             stackChoice.put(node.groupKey, idx);
+                            persistChoice(node);
                             rebuild();
                         }));
             }
@@ -558,6 +617,7 @@ public class CraftTreeScreen extends Screen {
                         c.title().getString(), inputsSummary(c), i == cur,
                         () -> {
                             recipeChoice.put(node.key, idx);
+                            persistChoice(node);
                             rebuild();
                         },
                         c.ref().category(), c.ref().recipe(), ins, c.output().copy()));
@@ -636,6 +696,11 @@ public class CraftTreeScreen extends Screen {
     /** F-бинд и звезда-кнопка: добавить/убрать текущее дерево в избранное. */
     public void toggleFavorite() {
         boolean now = FavoriteTreeStorage.get().toggleFavorite(target);
+        if (now) {
+            // Добавили в избранное — сохраняем ТЕКУЩИЕ выборы (варианты рецептов/
+            // предметов и отметки «основной»), а не только будущие изменения.
+            persistAllState();
+        }
         if (this.minecraft != null && this.minecraft.player != null) {
             this.minecraft.player.displayClientMessage(Component.translatable(
                     now ? "jeicrafttree.favorite_added" : "jeicrafttree.favorite_removed"), true);
@@ -902,6 +967,10 @@ public class CraftTreeScreen extends Screen {
      */
     /** Свёрнута ли панель «Итого к добыче» (клик по заголовку/стрелке). */
     private boolean totalsExpanded = true;
+    /** Что уже есть у игрока на момент открытия дерева (инвентарь + контейнер/AE2) —
+     *  для счётчика «осталось добыть» в панели «Итого к добыче». */
+    private com.example.jeicrafttree.tree.AvailableItems available =
+            com.example.jeicrafttree.tree.AvailableItems.empty();
     /** Высота шапки панели — для хит-теста «клик по заголовку». */
     private int totalsHeaderH = TL_HEADER_H;
 
@@ -926,7 +995,7 @@ public class CraftTreeScreen extends Screen {
         List<Map.Entry<ResourceLocation, Long>> entries = new ArrayList<>(totals.base.entrySet());
         int maxAmtW = 0;
         for (Map.Entry<ResourceLocation, Long> e : entries) {
-            maxAmtW = Math.max(maxAmtW, font.width("x" + e.getValue()));
+            maxAmtW = Math.max(maxAmtW, font.width(amountText(e)));
         }
         // Чип: иконка 16 + «xN» + имя (обрезается «…», максимум ~80px).
         int chipW = Math.min(190, Math.max(80, 16 + 4 + maxAmtW + 86));
@@ -954,10 +1023,49 @@ public class CraftTreeScreen extends Screen {
         return new TotalsLayout(x, y, w, h, cols, chipW, shownRows, overflow, magX, magY, magS);
     }
 
-    /** Текст заголовка панели: развёрнут — «Итого к добыче ▼», свёрнут — «… ▶ (N)». */
+    /**
+     * Сумма по строке итогов: «xN», а если что-то уже есть — остаток:
+     * «→K» (ещё нужно добыть) или «✔» (уже хватает).
+     */
+    private String amountText(Map.Entry<ResourceLocation, Long> e) {
+        long need = e.getValue();
+        String amt = "x" + need;
+        long have = available.have(e.getKey());
+        if (have <= 0) {
+            return amt;
+        }
+        long left = Math.max(0, need - have);
+        return amt + (left > 0 ? "\u2192" + left : "\u2714");
+    }
+
+    /** Сколько всего ещё осталось добыть (сумма остатков по всем строкам итогов). */
+    private long remainingTotal() {
+        if (!available.hasAny()) {
+            return 0;
+        }
+        long sum = 0;
+        for (Map.Entry<ResourceLocation, Long> e : totals.base.entrySet()) {
+            long need = e.getValue();
+            long have = available.have(e.getKey());
+            if (need > have) {
+                sum += need - have;
+            }
+        }
+        return sum;
+    }
+
+    /** Текст заголовка панели: развёрнут — «Итого к добыче ▼», свёрнут — «… ▶ (N)»;
+     *  в развёрнутом виде и при наличии снимка — ещё и «· осталось: K» / «· всё есть». */
     private String headerText(int count) {
-        return Component.translatable("jeicrafttree.summary").getString()
+        String base = Component.translatable("jeicrafttree.summary").getString()
                 + (totalsExpanded ? " \u25BC" : " \u25B6 (" + count + ")");
+        if (totalsExpanded && !totals.base.isEmpty() && available.hasAny()) {
+            long left = remainingTotal();
+            base += "  \u00b7 " + (left > 0
+                    ? Component.translatable("jeicrafttree.remaining", left).getString()
+                    : Component.translatable("jeicrafttree.remaining_done").getString());
+        }
+        return base;
     }
 
     /**
@@ -1058,13 +1166,54 @@ public class CraftTreeScreen extends Screen {
                 }
             }
             String amt = "x" + e.getValue();
-            g.drawString(font, amt, cx + 20, cy + (TL_ROW_H - 9) / 2, 0xFFFFE08A, false);
+            int textY = cy + (TL_ROW_H - 9) / 2;
+            g.drawString(font, amt, cx + 20, textY, 0xFFFFE08A, false);
+            int tx = cx + 20 + font.width(amt);
+            // Счётчик «осталось добыть»: сверяем с тем, что уже есть (инвентарь /
+            // контейнер / ME-сеть AE2). «→K» — ещё нужно K шт, «✔» — уже хватает.
+            long have = available.have(e.getKey());
+            if (have > 0) {
+                long left = Math.max(0, e.getValue() - have);
+                String tail = left > 0 ? "\u2192" + left : "\u2714";
+                g.drawString(font, tail, tx, textY, left > 0 ? 0xFF88CCFF : 0xFF66FF88, false);
+                tx += font.width(tail);
+            }
+            tx += 4;
             String name = meta != null && meta.name() != null
                     ? meta.name().getString()
                     : (st != null ? st.getHoverName().getString() : e.getKey().toString());
-            g.drawString(font, trimToWidth(font, name, layout.chipW() - 24 - font.width(amt) - 4),
-                    cx + 24 + font.width(amt), cy + (TL_ROW_H - 9) / 2, 0xFFDDDDDD, false);
+            g.drawString(font, trimToWidth(font, name, cx + layout.chipW() - tx - 2),
+                    tx, textY, 0xFFDDDDDD, false);
         }
+        // Подсказка-источник счётчика (что учтено) — по наведению на заголовок.
+        renderTotalsSourcesTooltip(g, mouseX, mouseY, layout);
+    }
+
+    /** Подсказка-источник счётчика: инвентарь / инвентарь+контейнер / инвентарь+ME-сеть (AE2). */
+    private void renderTotalsSourcesTooltip(GuiGraphics g, int mouseX, int mouseY, TotalsLayout layout) {
+        if (!available.hasAny()) {
+            return;
+        }
+        int hx0 = layout.x();
+        int hx1 = layout.x() + layout.w() - layout.magS() - 10;
+        int hy0 = layout.y();
+        int hy1 = layout.y() + TL_HEADER_H;
+        if (mouseX < hx0 || mouseX > hx1 || mouseY < hy0 || mouseY > hy1) {
+            return;
+        }
+        String tip = Component.translatable(available.fromMe()
+                ? "jeicrafttree.sources_me"
+                : (available.fromContainer()
+                        ? "jeicrafttree.sources_chest" : "jeicrafttree.sources_inv")).getString();
+        int tw = font.width(tip) + 8;
+        int tx = Math.max(4, Math.min(mouseX - tw / 2, this.width - tw - 4));
+        int ty = Math.max(4, layout.y() - 14);
+        g.fill(tx, ty, tx + tw, ty + 12, 0xF0101418);
+        g.fill(tx, ty, tx + tw, ty + 1, 0xFF5566AA);
+        g.fill(tx, ty + 11, tx + tw, ty + 12, 0xFF5566AA);
+        g.fill(tx, ty, tx + 1, ty + 12, 0xFF5566AA);
+        g.fill(tx + tw - 1, ty, tx + tw, ty + 12, 0xFF5566AA);
+        g.drawString(font, tip, tx + 4, ty + 2, 0xFFDDDDDD, false);
     }
 
     /**
@@ -1306,7 +1455,7 @@ public class CraftTreeScreen extends Screen {
         if (totalListX >= 0 && mouseX >= totalListX && mouseX <= totalListX + totalListW
                 && mouseY >= totalListY && mouseY <= totalListY + totalListH) {
             if (button == 0) {
-                this.minecraft.setScreen(new TotalCostScreen(this, totals));
+                this.minecraft.setScreen(new TotalCostScreen(this, totals, available));
                 return true;
             }
         }
@@ -1388,12 +1537,14 @@ public class CraftTreeScreen extends Screen {
         if (node.alternatives.size() > 1) {
             int cur = stackChoice.getOrDefault(node.groupKey, 0);
             stackChoice.put(node.groupKey, (cur + 1) % node.alternatives.size());
+            persistChoice(node);
             rebuild();
         } else if (node.recipeAlternatives.size() > 1) {
             // Старт от реально показанного рецепта (builder мог пропустить циклические).
             int cur = recipeChoice.getOrDefault(node.key,
                     node.chosenIndex >= 0 ? node.chosenIndex : 0);
             recipeChoice.put(node.key, (cur + 1) % node.recipeAlternatives.size());
+            persistChoice(node);
             rebuild();
         }
     }
