@@ -25,28 +25,14 @@ public class CraftTreeJeiPlugin implements IModPlugin {
     /** Рантайм JEI; заполняется в onRuntimeAvailable. Null до инициализации JEI. */
     public static volatile IJeiRuntime runtime;
 
-    /** ВРЕМЕННАЯ ДИАГНОСТИКА: пишет мимо log4j. */
-    private static void dbg(String msg) {
-        try {
-            java.nio.file.Files.writeString(
-                    java.nio.file.Path.of("crafttree-debug.txt"),
-                    "[PLUGIN] " + msg + System.lineSeparator(),
-                    java.nio.file.StandardOpenOption.CREATE,
-                    java.nio.file.StandardOpenOption.APPEND);
-        } catch (Throwable ignore) {
-        }
-    }
-
     @Override
     public ResourceLocation getPluginUid() {
-        dbg("getPluginUid called");
         // ResourceLocation.fromNamespaceAndPath — ванильный API (NeoForge 1.21).
         return ResourceLocation.fromNamespaceAndPath(CraftTree.MODID, "craft_tree");
     }
 
     @Override
     public void onRuntimeAvailable(IJeiRuntime jeiRuntime) {
-        dbg("onRuntimeAvailable called");
         // IModPlugin.onRuntimeAvailable(IJeiRuntime) — подтверждено в JAR.
         runtime = jeiRuntime;
     }
@@ -59,10 +45,8 @@ public class CraftTreeJeiPlugin implements IModPlugin {
         // — подтверждён в mezz/jei/api/registration/IAdvancedRegistration.java:63 (since 19.27.0).
         // IAdvancedRegistration.getJeiHelpers() — подтверждено в JAR (строка 24).
         // IJeiHelpers.getGuiHelper() — mezz/jei/api/helpers/IJeiHelpers.java:27.
-        dbg("registerAdvanced called, registering button factory");
         IGuiHelper guiHelper = registration.getJeiHelpers().getGuiHelper();
         IRecipeButtonControllerFactory factory = new CraftTreeButtonFactory(guiHelper);
         registration.addRecipeButtonFactory(factory);
-        dbg("registerAdvanced: button factory added");
     }
 }

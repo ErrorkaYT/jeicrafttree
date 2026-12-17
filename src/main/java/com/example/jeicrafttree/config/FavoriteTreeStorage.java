@@ -69,6 +69,10 @@ public final class FavoriteTreeStorage {
     private final List<FavoriteEntry> favorites = new ArrayList<>();
     /** treeId -> ids выполненных узлов. */
     private final Map<String, Set<String>> completed = new LinkedHashMap<>();
+    /** treeId -> registry id предметов, помеченных «основными» (сырьевыми, Shift+ПКМ).
+     *  Сохраняются только для деревьев в избранном; при открытии избранного дерева
+     *  отметки восстанавливаются (CraftTreeScreen.loadRawMarks). */
+    private final Map<String, Set<String>> rawNodes = new LinkedHashMap<>();
 
     private FavoriteTreeStorage() {}
 
@@ -89,6 +93,7 @@ public final class FavoriteTreeStorage {
     public void load() {
         favorites.clear();
         completed.clear();
+        rawNodes.clear();
         try {
             Path p = path();
             if (!Files.exists(p)) {
@@ -115,12 +120,27 @@ public final class FavoriteTreeStorage {
                     completed.put(en.getKey(), ids);
                 }
             }
+            if (root.has("rawNodes") && root.get("rawNodes").isJsonObject()) {
+                JsonObject raw = root.getAsJsonObject("rawNodes");
+                for (Map.Entry<String, JsonElement> en : raw.entrySet()) {
+                    Set<String> ids = new HashSet<>();
+                    if (en.getValue().isJsonArray()) {
+                        for (JsonElement idEl : en.getValue().getAsJsonArray()) {
+                            ids.add(idEl.getAsString());
+                        }
+                    }
+                    if (!ids.isEmpty()) {
+                        rawNodes.put(en.getKey(), ids);
+                    }
+                }
+            }
         } catch (Throwable t) {
             // Повреждённый файл не роняет клиент — стартуем с пустого хранилища.
             org.apache.logging.log4j.LogManager.getLogger("jeicrafttree")
                     .error("[FAV] load failed", t);
             favorites.clear();
             completed.clear();
+            rawNodes.clear();
         }
     }
 
@@ -149,6 +169,15 @@ public final class FavoriteTreeStorage {
                 comp.add(en.getKey(), arr);
             }
             root.add("completed", comp);
+            JsonObject raw = new JsonObject();
+            for (Map.Entry<String, Set<String>> en : rawNodes.entrySet()) {
+                JsonArray arr = new JsonArray();
+                for (String id : en.getValue()) {
+                    arr.add(id);
+                }
+                raw.add(en.getKey(), arr);
+            }
+            root.add("rawNodes", raw);
             Files.writeString(p, GSON.toJson(root), StandardCharsets.UTF_8);
         } catch (Throwable t) {
             org.apache.logging.log4j.LogManager.getLogger("jeicrafttree")
@@ -214,6 +243,7 @@ public final class FavoriteTreeStorage {
     public boolean removeFavorite(String id) {
         boolean removed = favorites.removeIf(e -> e.id.equals(id));
         completed.remove(id);
+        rawNodes.remove(id);
         if (removed) {
             save();
         }
@@ -244,6 +274,26 @@ public final class FavoriteTreeStorage {
             ids.remove(nodeId);
             if (ids.isEmpty()) {
                 completed.remove(treeId);
+            }
+        }
+        save();
+    }
+
+    /** registry id предметов, помеченных «основными» (сырьевыми) для дерева. */
+    public Set<String> getRawNodes(String treeId) {
+        return rawNodes.getOrDefault(treeId, Set.of());
+    }
+
+    /** Отметка «основной» (сырьё) для предмета дерева; persist сразу.
+     *  Вызывается только если дерево в избранном (CraftTreeScreen.toggleNodeRaw). */
+    public void markRaw(String treeId, ResourceLocation itemId, boolean raw) {
+        Set<String> ids = rawNodes.computeIfAbsent(treeId, k -> new HashSet<>());
+        if (raw) {
+            ids.add(itemId.toString());
+        } else {
+            ids.remove(itemId.toString());
+            if (ids.isEmpty()) {
+                rawNodes.remove(treeId);
             }
         }
         save();

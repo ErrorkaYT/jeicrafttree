@@ -35,6 +35,10 @@ public class CraftNode {
     public TagKey<Item> tagKey;
     /** Отметка «Сделано» (заполняет CraftTreeScreen из FavoriteTreeStorage при рендере). */
     public boolean done;
+    /** «Основной» (сырьевой) узел: пользователь пометил предмет как базовый материал
+     *  (Shift+ПКМ). Для таких узлов рецепт НЕ ищется и дети НЕ создаются — количество
+     *  попадает в Totals/Surplus как есть. Сохраняется в FavoriteTreeStorage. */
+    public boolean isRaw = false;
     /** Варианты РЕЦЕПТА для этого предмета (>1 => ПКМ переключает, если нет вариантов предмета). */
     public List<CraftTreeBuilder.Candidate> recipeAlternatives = List.of();
     public CraftNode parent;
