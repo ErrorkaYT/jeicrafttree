@@ -6,7 +6,6 @@ import mezz.jei.api.helpers.IGuiHelper;
 import mezz.jei.api.gui.buttons.IIconButtonController;
 import mezz.jei.api.recipe.advanced.IRecipeButtonControllerFactory;
 import net.minecraft.world.item.ItemStack;
-import org.jetbrains.annotations.Nullable;
 
 import java.util.List;
 
@@ -45,24 +44,35 @@ public final class CraftTreeButtonFactory implements IRecipeButtonControllerFact
     /** Готовый IDrawable иконки (см. конструктор). */
     private final IDrawable icon;
 
-    @Nullable
     @Override
     public <T> IIconButtonController createButtonController(IRecipeLayoutDrawable<T> recipeLayoutDrawable) {
+        // 0) Не-рецептные категории (топливо/информация — те же фильтры, что в
+        //    индексе CraftTreeBuilder): дерево для них бессмысленно, кнопку не
+        //    показываем. Для ВСЕХ остальных категорий контроллер создаётся всегда.
+        String uid = null;
+        try {
+            var recipeType = recipeLayoutDrawable.getRecipeCategory().getRecipeType();
+            uid = recipeType == null || recipeType.getUid() == null
+                    ? null : recipeType.getUid().toString();
+        } catch (Throwable ignore) {
+        }
+        if (uid != null && (uid.contains("fuel") || uid.contains("info"))) {
+            return null;
+        }
         // 1) Основной путь: OUTPUT-слоты layout (работает для ЛЮБЫХ категорий JEI —
         //    и ванильных, и Create, и HBM: слоты заполняет сама категория в setRecipe).
         List<ItemStack> outputs = CraftTreeButtonController.outputStacksOf(recipeLayoutDrawable);
         if (outputs.isEmpty()) {
             // 2) Fallback: результат рецепта (ванильный Recipe.getResultItem / reflection).
             ItemStack result = CraftTreeButtonController.resultOf(recipeLayoutDrawable.getRecipe());
-            if (result == null || result.isEmpty()) {
-                if (DEBUG) {
-                    LOGGER.debug("createButtonController: no OUTPUT slots and no result for recipe {}",
-                            recipeLayoutDrawable.getRecipe() == null ? "null"
-                                    : recipeLayoutDrawable.getRecipe().getClass().getName());
-                }
-                return null; // ни выходов, ни результата — кнопку не показываем
+            if (result != null && !result.isEmpty()) {
+                outputs = List.of(result);
             }
-            outputs = List.of(result);
+        }
+        if (outputs.isEmpty()) {
+            // 3) Fallback ТЗ пункт 5 (кнопка HBM/Create не должна пропадать):
+            //    первый непустой INPUT-стек, затем катализатор категории.
+            outputs = CraftTreeButtonController.nonInputStacksOf(recipeLayoutDrawable);
         }
         if (DEBUG) {
             LOGGER.debug("createButtonController: recipe={} outputs={}",
@@ -70,6 +80,9 @@ public final class CraftTreeButtonFactory implements IRecipeButtonControllerFact
                             : recipeLayoutDrawable.getRecipe().getClass().getName(),
                     outputs.stream().map(ItemStack::getDisplayName).toList());
         }
+        // ТЗ, пункт 5: контроллер НЕ возвращает null — кнопка создаётся всегда;
+        // если цель определить не удалось, onPress просто ничего не откроет
+        // (и запишет предупреждение в лог).
         return new CraftTreeButtonController(recipeLayoutDrawable, icon, outputs);
     }
 

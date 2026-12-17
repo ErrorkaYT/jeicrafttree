@@ -86,7 +86,12 @@ import java.util.TreeMap;
  * крафт/плавка прежде кастомных категорий; альтернативы сохраняются для
  * ПКМ-переключения (recipeAlternatives).
  *
- * Защита от циклов: Set ключей на текущем пути + leadsToPathCycle + лимит глубины.
+ * Защита от циклов (ТЗ, пункт 4; образец — JEI Plus Plus RecipeTreeData.expand):
+ * path-based детектор — по каждой ветке рекурсии передаются Set<String> recipeKey
+ * (typeUid|registryId или identityHashCode) и Set ключей предметов. recipeKey
+ * добавляется в path ТОЛЬКО после того, как рецепт найден и проверен (корень не
+ * может быть «циклом»), и снимается после построения поддерева. Никаких
+ * глобальных visited-сетов и обходов графа — только O(1)-проверки на узле.
  */
 public class CraftTreeBuilder {
 
@@ -96,6 +101,13 @@ public class CraftTreeBuilder {
     public static final boolean DEBUG = Boolean.getBoolean("jeicrafttree.debug");
 
     private static final int MAX_DEPTH = 48;
+
+    /**
+     * Бюджет узлов на одну сборку дерева (образец — MAX_NODES=384 в JEI Plus Plus):
+     * страховка от экспоненциального разрастания ветвей на патологических графах модов.
+     * При исчерпании дочерние узлы не создаются (узел остаётся шагом «скрафтить»).
+     */
+    private static final int MAX_NODES = 1200;
 
     /** Тип рецепта: определяет иконку узла (сетка крафта / печь / коптильня / костёр / катализатор категории). */
     public enum CraftType { CRAFTING, SMELTING, BLASTING, SMOKING, CAMPFIRE, CUSTOM }
@@ -110,20 +122,33 @@ public class CraftTreeBuilder {
                        @Nullable TagKey<Item> tagKey) {}
 
     /**
-     * Кандидат рецепта для выхода (ТЗ, пункт 1): тип, unified-ссылка RecipeRef
-     * (категория + объект рецепта + RecipeType + id), входы, ВСЕ выходы,
-     * канонический выход, заголовок категории, sourceId и иконка-катализатор
-     * для кастомных категорий.
+     * Кандидат рецепта для выхода (ТЗ, пункты 1 и 4): тип, RecipeSnapshot
+     * (RecipeRef со стабильным ключом + входы/выходы по СТРОГИМ ролям INPUT/OUTPUT),
+     * заголовок категории, sourceId, иконка-катализатор для кастомных категорий,
+     * recipeKey для path-детектора циклов (type|id/identity|outputItem) и
+     * канонический выход этого кандидата.
      */
     public record Candidate(
             CraftType type,
-            RecipeRef ref,
-            List<Slot> inputs,
-            List<ItemStack> outputs,
-            ItemStack output,
+            RecipeSnapshot snapshot,
             Component title,
             String sourceId,
-            @Nullable ItemStack catalystIcon) {}
+            @Nullable ItemStack catalystIcon,
+            String recipeKey,
+            ItemStack output) {
+
+        public RecipeRef ref() {
+            return snapshot.ref();
+        }
+
+        public List<Slot> inputs() {
+            return snapshot.inputs();
+        }
+
+        public List<ItemStack> outputs() {
+            return snapshot.outputs();
+        }
+    }
 
     private final IRecipeManager recipeManager;
     /** индекс: предмет-выход -> все рецепты-кандидаты (строится один раз). */
@@ -146,8 +171,12 @@ public class CraftTreeBuilder {
         totals.clear();
         IngKey rootKey = IngKey.of(target);
         Slot rootSlot = new Slot(target.copy(), List.of(target.copy()), null);
+        // Path-детектор циклов (ТЗ, пункт 4): recipeKey текущей ветки + ключи
+        // предметов. Корень НЕ добавляется в path до поиска и проверки рецепта —
+        // корень не может быть «Циклическим крафтом» без предка в path.
         return expand(rootKey, Math.max(1, target.getCount()), rootSlot,
-                new HashSet<>(), 0, totals, recipeOverrides, stackOverrides, null);
+                new HashSet<>(), new HashSet<>(), 0, totals, recipeOverrides,
+                stackOverrides, null, new int[]{MAX_NODES});
     }
 
     // ---------- индексация рецептов (ВСЕ категории JEI) ----------
@@ -255,53 +284,73 @@ public class CraftTreeBuilder {
     @SuppressWarnings({"unchecked", "rawtypes"})
     private boolean indexRecipe(IRecipeCategory category, RecipeType<?> type, Object recipeObj,
                                 Map<String, Integer> indexedCounts) {
-        // ---- 1. Выходы: IIngredientSupplier.getIngredients(OUTPUT) (ТЗ, пункт 1) ----
-        // getRecipeIngredients(IRecipeCategory<T>, T) — since 19.9.0; внутри вызывает
-        // category.setRecipe(builder, recipe, FocusGroup.EMPTY) — работает для ЛЮБОЙ категории.
+        // ---- 1. Поставщик JEI + RecipeSnapshot: входы/выходы по СТРОГИМ ролям
+        // (ТЗ, пункты 1 и 3). getRecipeIngredients(IRecipeCategory<T>, T) — since
+        // 19.9.0; внутри вызывает category.setRecipe(builder, recipe, FocusGroup.EMPTY)
+        // — работает для ЛЮБОЙ категории (сверено: mezz/jei/library/util/
+        // IngredientSupplierHelper.java).
         IIngredientSupplier supplier = null;
         try {
             supplier = recipeManager.getRecipeIngredients(category, recipeObj);
         } catch (Throwable t) {
-            // Поставщик не нужен, если рецепт ванильный (output возьмём из Recipe).
+            // Если поставщик недоступен, рецепт всё равно может быть ванильным
+            // (входы/выходы возьмём из самого Recipe).
             if (!(recipeObj instanceof RecipeHolder)) {
                 return false;
             }
         }
 
-        List<ItemStack> outputs = supplierOutputs(supplier);
         Recipe<?> vanilla = null;
         if (recipeObj instanceof RecipeHolder<?> holder) {
             vanilla = holder.value();
         } else if (recipeObj instanceof Recipe<?> r) {
             vanilla = r;
         }
+
+        // ---- 2. Входы: ТОЛЬКО роль INPUT (CATALYST/топливо/слоты без роли НЕ
+        // читаются — иначе выход рецепта попал бы во входы и дал ложный цикл,
+        // ТЗ пункт 3) ----
+        List<Slot> inputs;
+        int inputSlotCount;
+        boolean unsupportedInputs;
+        if (vanilla != null) {
+            // Ванильный путь: recipe.getIngredients() сохраняет TagValue -> tagKey
+            // (нужно Totals для агрегации по тегу руды; поставщик тегов не несёт).
+            inputs = vanillaSlots(vanilla);
+            inputSlotCount = inputs.size();
+            unsupportedInputs = false;
+        } else {
+            InputRead read = readInputs(supplier);
+            inputs = read.slots();
+            inputSlotCount = read.slotCount();
+            unsupportedInputs = read.unsupported();
+        }
+
+        // ---- 3. Выходы: ТОЛЬКО роль OUTPUT, по слотам (multi-output: Create
+        // Mechanical Crafting, HBM — каждый выход отдельно) ----
+        List<List<ItemStack>> outputSlots = readOutputSlots(supplier);
+        List<ItemStack> outputs = new ArrayList<>();
+        for (List<ItemStack> slot : outputSlots) {
+            outputs.addAll(slot);
+        }
         if (outputs.isEmpty() && vanilla != null) {
             try {
                 ItemStack result = vanilla.getResultItem(RegistryAccess.EMPTY);
                 if (result != null && !result.isEmpty()) {
+                    outputSlots = List.of(List.of(result.copy()));
                     outputs = List.of(result.copy());
                 }
             } catch (Throwable ignore) {
                 // Результат ванильного рецепта без провайдера реестра — не индексируем.
             }
         }
-        // Рецепт/категория без OUTPUT-стекa не может быть целью дерева — исключаем
-        // (покрывает и «только CATALYST»-категории, ТЗ пункт 4).
+        // Рецепт/категория без единого OUTPUT-стека не может быть целью дерева —
+        // исключаем (покрывает и «только CATALYST»-категории, ТЗ пункт 4).
         if (outputs.isEmpty()) {
             return false;
         }
 
-        // ---- 2. Входы ----
-        List<Slot> inputs;
-        if (vanilla != null) {
-            // Ванильный путь: recipe.getIngredients() сохраняет TagValue -> tagKey
-            // (нужно Totals для агрегации по тегу руды; поставщик тегов не несёт).
-            inputs = vanillaSlots(vanilla);
-        } else {
-            inputs = supplierInputs(supplier);
-        }
-
-        // ---- 3. Тип рецепта и иконка ----
+        // ---- 4. Тип рецепта и иконка ----
         CraftType craftType = craftTypeOf(vanilla);
         ResourceLocation typeUid = null;
         try {
@@ -314,9 +363,14 @@ public class CraftTreeBuilder {
             catalystIcon = catalystOf(type); // IRecipeCatalystLookup.getItemStack()
         }
 
-        // ---- 4. RecipeRef + индексация по КАЖДОМУ выходу ----
+        // ---- 5. RecipeRef + RecipeSnapshot + индексация по КАЖДОМУ выходу ----
         ResourceLocation registryId = registryIdOf(category, recipeObj);
-        RecipeRef ref = new RecipeRef(category, recipeObj, type, registryId);
+        // RecipeRef.of — ключ typeUid|registryId или typeUid|runtime/identityHash:
+        // для кастомных категорий (Create/HBM) без registry-id ключ не схлопывается
+        // в null/константу (ТЗ, пункт 4d).
+        RecipeRef ref = RecipeRef.of(category, recipeObj, type, registryId);
+        RecipeSnapshot snapshot = new RecipeSnapshot(ref, List.copyOf(inputs), inputSlotCount,
+                unsupportedInputs, List.copyOf(outputs), List.copyOf(outputSlots));
         String sourceId = registryId != null ? registryId.toString() : "unknown";
         Component title;
         try {
@@ -330,17 +384,64 @@ public class CraftTreeBuilder {
             if (out == null || out.isEmpty()) {
                 continue;
             }
-            Candidate candidate = new Candidate(craftType, ref, inputs, outputs,
-                    out.copy(), title, sourceId, catalystIcon);
+            // recipeKey (ТЗ, пункт 4d): type|id/identityHash|outputItemId.
+            String recipeKey = ref.key() + "|" + IngKey.of(out).id();
+            Candidate candidate = new Candidate(craftType, snapshot, title, sourceId,
+                    catalystIcon, recipeKey, out.copy());
             index.computeIfAbsent(IngKey.of(out), k -> new ArrayList<>()).add(candidate);
         }
         indexedCounts.merge(label, 1, Integer::sum);
         return true;
     }
 
-    /** OUTPUT-стеки поставщика JEI (пустые/не-ItemStack отбрасываются). */
-    private static List<ItemStack> supplierOutputs(@Nullable IIngredientSupplier supplier) {
-        List<ItemStack> result = new ArrayList<>();
+
+    /** Результат чтения роли INPUT: слоты + общее число слотов + флаг «неподдерживаемые». */
+    private record InputRead(List<Slot> slots, int slotCount, boolean unsupported) {}
+
+    /**
+     * Входы из поставщика JEI — ТОЛЬКО роль RecipeIngredientRole.INPUT (ТЗ, пункт 3):
+     * CATALYST — другая роль и не читается, fuel-категории отсекаются при индексации,
+     * getAllIngredients() без роли не используется — иначе выход рецепта попал бы
+     * во входы и дал ложный цикл. Пустые/непредставимые ингредиенты (жидкости)
+     * пропускаются, но помечаются флагом unsupported — это НЕ цикл.
+     */
+    private static InputRead readInputs(@Nullable IIngredientSupplier supplier) {
+        if (supplier == null) {
+            return new InputRead(List.of(), 0, false);
+        }
+        List<Slot> slots = new ArrayList<>();
+        int count = 0;
+        boolean unsupported = false;
+        List<ITypedIngredient<?>> typed;
+        try {
+            typed = supplier.getIngredients(RecipeIngredientRole.INPUT);
+        } catch (Throwable t) {
+            return new InputRead(List.of(), 0, true);
+        }
+        for (ITypedIngredient<?> ingredient : typed) {
+            count++;
+            if (ingredient == null) {
+                unsupported = true;
+                continue;
+            }
+            ItemStack stack = ingredient.getItemStack().orElse(null);
+            if (stack == null || stack.isEmpty()) {
+                unsupported = true; // жидкость/пустой слот — пропуск, не цикл
+                continue;
+            }
+            slots.add(new Slot(stack.copy(), List.of(stack.copy()), null));
+        }
+        return new InputRead(slots, count, unsupported);
+    }
+
+    /**
+     * Выходы из поставщика JEI — ТОЛЬКО роль RecipeIngredientRole.OUTPUT, по слотам.
+     * Multi-output рецепты (Create Mechanical Crafting, машины HBM) сохраняются
+     * послотово — для сопоставления цели с выходом и учёта количества именно
+     * этого выхода (ТЗ, пункт 3).
+     */
+    private static List<List<ItemStack>> readOutputSlots(@Nullable IIngredientSupplier supplier) {
+        List<List<ItemStack>> result = new ArrayList<>();
         if (supplier == null) {
             return result;
         }
@@ -351,34 +452,15 @@ public class CraftTreeBuilder {
             return result;
         }
         for (ITypedIngredient<?> ingredient : typed) {
-            ItemStack stack = ingredient == null ? null : ingredient.getItemStack().orElse(null);
+            if (ingredient == null) {
+                continue;
+            }
+            ItemStack stack = ingredient.getItemStack().orElse(null);
             if (stack != null && !stack.isEmpty()) {
-                result.add(stack.copy());
+                result.add(List.of(stack.copy()));
             }
         }
         return result;
-    }
-
-    /** INPUT-стеки поставщика JEI (кастомные категории: Create, HBM). CATALYST — другая роль, отсечён. */
-    private static List<Slot> supplierInputs(@Nullable IIngredientSupplier supplier) {
-        List<Slot> slots = new ArrayList<>();
-        if (supplier == null) {
-            return slots;
-        }
-        List<ITypedIngredient<?>> typed;
-        try {
-            typed = supplier.getIngredients(RecipeIngredientRole.INPUT);
-        } catch (Throwable t) {
-            return slots;
-        }
-        for (ITypedIngredient<?> ingredient : typed) {
-            ItemStack stack = ingredient == null ? null : ingredient.getItemStack().orElse(null);
-            if (stack == null || stack.isEmpty()) {
-                continue;
-            }
-            slots.add(new Slot(stack.copy(), List.of(stack.copy()), null));
-        }
-        return slots;
     }
 
     /** Входы ванильного рецепта: Ingredient.getItems() + TagValue -> tagKey (как раньше). */
@@ -508,10 +590,15 @@ public class CraftTreeBuilder {
      * Узел = один шаг рецепта: выход + required; входы рецепта — дочерние узлы
      * следующего уровня. Лист (нет рецепта) добавляется в Totals один раз,
      * с множителем по всей цепочке.
+     *
+     * Циклы (ТЗ, пункт 4; образец — JEI Plus Plus RecipeTreeData.expand):
+     * recipePath — множество recipeKey текущей ветки, itemPath — множество ключей
+     * предметов текущей ветки. Обе проверки O(1), без обходов графа.
      */
-    private CraftNode expand(IngKey key, long required, Slot slot, Set<IngKey> path, int depth,
-                             Totals totals, Map<IngKey, Integer> recipeOverrides,
-                             Map<IngKey, Integer> stackOverrides, CraftNode parent) {
+    private CraftNode expand(IngKey key, long required, Slot slot, Set<String> recipePath,
+                             Set<IngKey> itemPath, int depth, Totals totals,
+                             Map<IngKey, Integer> recipeOverrides, Map<IngKey, Integer> stackOverrides,
+                             CraftNode parent, int[] nodeBudget) {
         CraftNode node = new CraftNode(key, displayStackFor(key));
         node.required = required;
         node.parent = parent;
@@ -550,16 +637,27 @@ public class CraftTreeBuilder {
             }
         }
 
+        // a) Лимит глубины (ТЗ, пункт 4a) -> базовый материал (НЕ цикл).
         if (depth >= MAX_DEPTH) {
-            node.cycle = true;
             addBaseNode(node, totals, required);
             return node;
         }
 
+        // c) Рецепта нет -> «Базовый материал»/«Нет рецепта» (НЕ цикл).
         List<Candidate> alts = index.get(node.key);
-        if (alts == null || alts.isEmpty() || path.contains(node.key)) {
-            // ЛИСТ: рецепта нет, либо ключ уже посещён на текущей ветке (цикл).
-            node.cycle = path.contains(node.key);
+        if (alts == null || alts.isEmpty()) {
+            addBaseNode(node, totals, required);
+            return node;
+        }
+
+        // e) Предмет уже встречается на текущей ветке — реальный цикл (цепочка
+        // снова требует этот предмет). Помечаем ТОЛЬКО этот узел, ветку останавливаем.
+        // Проверка O(1): раньше здесь был обход графа leadsToPathCycle с бюджетом
+        // 512 — в модах (Create/HBM) граф входов почти любого предмета больше 512,
+        // поэтому ЛЮБОЙ рецепт ошибочно считался «циклическим» — это и была причина
+        // регрессии «всё = Циклический крафт».
+        if (itemPath.contains(node.key)) {
+            node.cycle = true;
             addBaseNode(node, totals, required);
             return node;
         }
@@ -575,14 +673,17 @@ public class CraftTreeBuilder {
         int chosenIdx = -1;
         for (int i = 0; i < ordered.size(); i++) {
             int idx = (start + i) % ordered.size();
-            if (!leadsToPathCycle(ordered.get(idx), path, node.key)) {
-                chosen = ordered.get(idx);
+            Candidate c = ordered.get(idx);
+            // e) recipeKey уже в path текущей ветки -> этот вариант циклический,
+            // берём следующий (остальные альтернативы сохраняются для ПКМ).
+            if (!recipePath.contains(c.recipeKey())) {
+                chosen = c;
                 chosenIdx = idx;
                 break;
             }
         }
         if (chosen == null) {
-            // Все варианты рецепта циклические -> предмет помечаем как базовый материал.
+            // Все варианты рецепта циклические -> «Циклический крафт» у этого узла.
             node.cycle = true;
             addBaseNode(node, totals, required);
             return node;
@@ -613,9 +714,12 @@ public class CraftTreeBuilder {
             totals.addSurplus(node.key.id(), node.leftover);
         }
 
+        // f) Ключи в path ДО построения детей; после построения — снимаются
+        // (ветка закрыта, ключ снова доступен для других ветвей).
+        recipePath.add(chosen.recipeKey());
+        itemPath.add(node.key);
         // Дочерние узлы: входы выбранного рецепта, сгруппированные по каноническому
         // предмету (несколько одинаковых слотов = один узел с суммарным количеством).
-        path.add(node.key);
         Map<IngKey, Slot> firstSlot = new LinkedHashMap<>();
         Map<IngKey, Integer> slotCount = new LinkedHashMap<>();
         for (Slot s : chosen.inputs()) {
@@ -625,11 +729,16 @@ public class CraftTreeBuilder {
         }
         List<CraftNode> children = new ArrayList<>();
         for (Map.Entry<IngKey, Slot> e : firstSlot.entrySet()) {
+            if (nodeBudget[0] <= 0) {
+                break; // бюджет узлов исчерпан (страховка от патологических графов)
+            }
+            nodeBudget[0]--;
             long need = (long) slotCount.get(e.getKey()) * crafts;
-            children.add(expand(e.getKey(), need, e.getValue(), path, depth + 1, totals,
-                    recipeOverrides, stackOverrides, node));
+            children.add(expand(e.getKey(), need, e.getValue(), recipePath, itemPath,
+                    depth + 1, totals, recipeOverrides, stackOverrides, node, nodeBudget));
         }
-        path.remove(node.key);
+        recipePath.remove(chosen.recipeKey());
+        itemPath.remove(node.key);
         node.children = List.copyOf(children);
         return node;
     }
@@ -706,46 +815,6 @@ public class CraftTreeBuilder {
             return;
         }
         totals.addBase(node.key.id(), required);
-    }
-
-    /**
-     * Ведёт ли рецепт своим выходом или входами к предмету, уже посещённому на текущем
-     * пути? Обход графа от входов кандидата с visited-сетом; при достижении любого
-     * члена path кандидат циклический и исключается (берётся следующий вариант).
-     */
-    private boolean leadsToPathCycle(Candidate candidate, Set<IngKey> path, IngKey self) {
-        if (path.contains(IngKey.of(candidate.output()))) {
-            return true;
-        }
-        Set<IngKey> blocked = new HashSet<>(path);
-        blocked.add(self);
-        Set<IngKey> visited = new HashSet<>();
-        List<IngKey> frontier = new ArrayList<>();
-        for (Slot s : candidate.inputs()) {
-            frontier.add(IngKey.of(s.canonical()));
-        }
-        while (!frontier.isEmpty()) {
-            IngKey k = frontier.remove(frontier.size() - 1);
-            if (blocked.contains(k)) {
-                return true;
-            }
-            if (!visited.add(k)) {
-                continue;
-            }
-            List<Candidate> producing = index.get(k);
-            if (producing == null) {
-                continue;
-            }
-            for (Candidate r : producing) {
-                for (Slot s : r.inputs()) {
-                    frontier.add(IngKey.of(s.canonical()));
-                }
-            }
-            if (visited.size() > 512) {
-                return true; // страховка от гигантских графов модов
-            }
-        }
-        return false;
     }
 
     // ---------- отладка в консоль ----------
