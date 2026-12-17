@@ -29,10 +29,15 @@ public final class ModKeyMappings {
             "key.jeicrafttree.toggle_node_done", KeyConflictContext.IN_GAME,
             InputConstants.Type.KEYSYM, GLFW.GLFW_KEY_X, CATEGORY);
 
-    /** R — переключить вариант тега/альтернативы у узла под курсором (внутри RecipeTreeScreen). */
-    public static final KeyMapping CYCLE_ALTERNATIVE = new KeyMapping(
-            "key.jeicrafttree.cycle_alternative", KeyConflictContext.IN_GAME,
-            InputConstants.Type.KEYSYM, GLFW.GLFW_KEY_R, CATEGORY);
+    /** V — открыть СПИСОК всех вариантов (предметы тега / рецепты) у узла под курсором. */
+    public static final KeyMapping OPEN_ALTERNATIVES = new KeyMapping(
+            "key.jeicrafttree.open_alternatives", KeyConflictContext.IN_GAME,
+            InputConstants.Type.KEYSYM, GLFW.GLFW_KEY_V, CATEGORY);
+
+    /** C — вернуть камеру к корню (тот же вид, что при входе в дерево). */
+    public static final KeyMapping RESET_CAMERA = new KeyMapping(
+            "key.jeicrafttree.reset_camera", KeyConflictContext.IN_GAME,
+            InputConstants.Type.KEYSYM, GLFW.GLFW_KEY_C, CATEGORY);
 
     private ModKeyMappings() {}
 }
